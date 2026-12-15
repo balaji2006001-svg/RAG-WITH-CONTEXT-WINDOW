@@ -1,16 +1,20 @@
-# Folio - Document Q&A (RAG)
+# Folio - Document & Web Q&A (RAG)
 
-Folio is a Streamlit application that answers questions from uploaded PDF, DOCX, TXT, and Markdown files using Gemini embeddings and retrieval. Each generated response streams with numbered inline citations and an expandable sources panel displaying the supporting passages.
+Folio is a Streamlit application that answers questions from uploaded PDF, DOCX, TXT, and Markdown files using Gemini embeddings and hybrid retrieval, and can automatically search the web using Gemini's built-in Google Search grounding. Each response streams with numbered inline citations, an `"Answered from"` badge, and an expandable sources panel.
 
 ## Features
 
-- **Document upload and library**: Upload multiple PDF, DOCX, TXT, and Markdown files, inspect indexed document counts, and manage or remove documents from the library.
-- **Paragraph-aware chunking**: Splits extracted text along paragraph and sentence boundaries with configurable passage length and character overlap.
-- **Cosine-similarity retrieval**: Searches normalized passage embeddings using cosine similarity with configurable top-k and minimum match thresholds.
-- **Streaming answers with citations**: Streams grounded responses from Gemini with numbered inline citations and a dedicated sources panel.
-- **Follow-up question handling**: Rewrites conversational follow-up questions into standalone search queries while keeping conversation context.
+- **Document upload and library**: Upload multiple PDF, DOCX, TXT, and Markdown files (with per-session file and size limits), inspect indexed document counts, and manage or remove documents from the library.
+- **Web search with Google Search grounding**: Toggle **Search the web** in the sidebar and choose between:
+  - **Documents first, web as fallback** (default): Searches uploaded documents first and falls back to Google Search if no passage passes the threshold or no documents are uploaded.
+  - **Documents + web**: Combines uploaded document passages with live Google Search results.
+  - **Documents only**: Queries only uploaded documents.
+- **Paragraph-aware chunking & hybrid retrieval**: Splits extracted text along paragraph and sentence boundaries and ranks passages using cosine similarity blended with exact keyword matching.
+- **Streaming answers with unified citations**: Streams grounded responses from Gemini with numbered inline citations, an answer-source badge (`Documents`, `Web`, or `Documents + Web`), and labeled `Document` / `Web` source cards.
+- **Follow-up question handling**: Rewrites conversational follow-up questions into standalone search queries for both document retrieval and web searches.
+- **Visitor-ready server-side key & session safeguards**: Reads `GEMINI_API_KEY` only on the server side (no sidebar key input) and enforces per-session question and upload limits with friendly rate-limit messages.
 - **Light and dark themes**: Switch cleanly between Light and Dark themes directly from the sidebar.
-- **Markdown conversation export**: Download the full conversation transcript and cited sources as a Markdown file.
+- **Markdown & JSON conversation export**: Download the full conversation transcript—including both Document and Web sources—as Markdown or JSON.
 
 ## Installation
 
@@ -26,14 +30,43 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## Configuration
+## Configuration (Server-Side API Key)
 
-Provide a Google Gemini API key using either of the following methods:
+Visitors do not enter an API key. Folio reads `GEMINI_API_KEY` on the server side in this order:
 
-- Set the `GEMINI_API_KEY` environment variable before starting the app.
-- Paste your API key directly into the **Gemini API key** field in the sidebar.
+1. `.streamlit/secrets.toml` (`st.secrets["GEMINI_API_KEY"]`)
+2. The `GEMINI_API_KEY` environment variable
+3. A local `.env` file (loaded via `python-dotenv`)
 
-Never commit your API key or `.streamlit/secrets.toml` / `.env` files to version control.
+### Local setup
+
+Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and add your key:
+
+```toml
+GEMINI_API_KEY = "your_key_here"
+```
+
+Alternatively, create a `.env` file in the project root with `GEMINI_API_KEY=your_key_here`, or set the `GEMINI_API_KEY` environment variable before starting the app.
+
+### Streamlit Community Cloud setup
+
+1. Deploy the repository to Streamlit Community Cloud.
+2. Open **App settings → Secrets** in the Streamlit Cloud dashboard.
+3. Add:
+   ```toml
+   GEMINI_API_KEY = "your_key_here"
+   ```
+
+Never commit `.env` or `.streamlit/secrets.toml` to version control.
+
+## Optional Environment Overrides
+
+- `FOLIO_CHAT_MODEL` (default: `gemini-2.5-flash`)
+- `FOLIO_EMBED_MODEL` (default: `gemini-embedding-001`)
+- `FOLIO_MAX_QUESTIONS` (default: `30` per session)
+- `FOLIO_MAX_FILES` (default: `10` per session)
+- `FOLIO_MAX_UPLOAD_MB` (default: `15` MB per file)
+- `FOLIO_MAX_SESSION_MB` (default: `40` MB total per session)
 
 ## Run
 
@@ -45,7 +78,8 @@ streamlit run app.py
 
 ## Project structure
 
-- `app.py` — Main Streamlit application containing the UI, document ingestion, embedding, retrieval, and streaming generation logic.
+- `app.py` — Main Streamlit application containing the UI, document ingestion, embedding, retrieval, Google Search grounding, and streaming generation logic.
 - `requirements.txt` — Python package dependencies.
-- `.gitignore` — Excludes environment files, secrets, Python cache, and virtual environments from Git.
+- `.streamlit/secrets.toml.example` — Example Streamlit secrets template for `GEMINI_API_KEY`.
+- `.gitignore` — Excludes `.env`, `.streamlit/secrets.toml`, Python cache, and virtual environments from Git.
 - `README.md` — Project documentation and setup instructions.

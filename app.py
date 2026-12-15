@@ -1,13 +1,13 @@
 """
-Folio - High-speed, animated document Q&A (RAG) in a single Streamlit file.
+Folio - High-speed, animated document & web Q&A (RAG) in a single Streamlit file.
 
 Setup
-    pip install "streamlit>=1.40" google-genai pypdf numpy python-docx
+    pip install -r requirements.txt
 
-API key (any one of these)
-    export GEMINI_API_KEY="your-key"
-    .streamlit/secrets.toml  ->  GEMINI_API_KEY = "your-key"
-    or paste it into the sidebar field when the app starts
+API key (server-side only, checked in order)
+    1. .streamlit/secrets.toml  ->  GEMINI_API_KEY = "your-key"
+    2. Environment variable      ->  export GEMINI_API_KEY="your-key"
+    3. Local .env file           ->  GEMINI_API_KEY=your-key
 
 Run
     streamlit run app.py
@@ -21,6 +21,7 @@ import html
 import io
 import json
 import os
+from pathlib import Path
 import random
 import re
 import time
@@ -28,6 +29,10 @@ import time
 import numpy as np
 import streamlit as st
 
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
 try:
     from pypdf import PdfReader
 except ImportError:
@@ -42,6 +47,48 @@ try:
 except ImportError:
     genai = None
     types = None
+
+
+# --------------------------------------------------------------------------
+# Model & Quota Configuration (overridable via environment variables)
+# --------------------------------------------------------------------------
+
+DEFAULT_CHAT_MODEL = os.environ.get("FOLIO_CHAT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+DEFAULT_EMBED_MODEL = os.environ.get("FOLIO_EMBED_MODEL", "gemini-embedding-001").strip() or "gemini-embedding-001"
+
+ANSWER_MODELS = list(
+    dict.fromkeys(
+        [
+            DEFAULT_CHAT_MODEL,
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
+            "gemini-2.0-flash",
+        ]
+    )
+)
+
+EMBED_MODELS = list(
+    dict.fromkeys(
+        [
+            DEFAULT_EMBED_MODEL,
+            "gemini-embedding-001",
+            "text-embedding-004",
+        ]
+    )
+)
+
+# Per-session protection limits for shared owner API key
+MAX_QUESTIONS_PER_SESSION = int(os.environ.get("FOLIO_MAX_QUESTIONS", "30"))
+MAX_FILES_PER_SESSION = int(os.environ.get("FOLIO_MAX_FILES", "10"))
+MAX_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_UPLOAD_MB", "15"))
+MAX_SESSION_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_SESSION_MB", "40"))
+
+WEB_MODES = [
+    "Documents first, web as fallback",
+    "Documents + web",
+    "Documents only",
+]
 
 
 # --------------------------------------------------------------------------
@@ -571,6 +618,28 @@ footer, [data-testid="stDecoration"] { display: none !important; }
   font-size: 0.74rem;
   font-weight: 500;
 }
+.fo-answer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-bottom: 0.45rem;
+  padding: 0.18rem 0.62rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  border: 1px solid var(--soft-border);
+  background: var(--soft);
+  color: var(--ink);
+}
+.fo-answer-badge-web {
+  border-color: var(--soft-warm-border);
+  background: var(--soft-warm);
+}
+.fo-answer-badge-mix {
+  border-color: rgba(125, 254, 125, 0.38);
+  background: var(--ok-bg);
+}
 
 /* Chat Input Bar */
 [data-testid="stBottom"],
@@ -671,6 +740,28 @@ footer, [data-testid="stDecoration"] { display: none !important; }
   padding: 0.16rem 0.5rem;
   border-radius: 999px;
   white-space: nowrap;
+}
+.src-type {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.14rem 0.48rem;
+  border-radius: 999px;
+  white-space: nowrap;
+  border: 1px solid var(--soft-border);
+  background: var(--soft);
+  color: var(--ink);
+}
+.src-type-web {
+  border-color: var(--soft-warm-border);
+  background: var(--soft-warm);
+}
+.src-url {
+  font-size: 0.76rem;
+  color: var(--muted);
+  word-break: break-all;
+  margin-bottom: 0.35rem;
 }
 .src-bar {
   height: 5px;
@@ -1075,18 +1166,6 @@ def inject_css(theme_name: str) -> None:
 # State & Client Management
 # --------------------------------------------------------------------------
 
-ANSWER_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-]
-
-EMBED_MODELS = [
-    "gemini-embedding-001",
-    "text-embedding-004",
-]
-
 SAMPLE_DOC_NAME = "Folio_Architecture_Guide.md"
 SAMPLE_DOC_CONTENT = """# Folio High-Speed RAG Architecture Guide
 
@@ -1111,42 +1190,58 @@ def init_state() -> None:
         "docs": {},             # doc_id -> {"name", "pages", "passages", "ext", "seconds"}
         "chunks": [],           # list of {"doc_id", "doc", "page", "text", "tokens"}
         "emb": None,            # np.ndarray (n, d), float32 L2-normalised
-        "messages": [],         # {"role", "content", "sources", "meta"}
+        "messages": [],         # {"role", "content", "sources", "meta", "source_mode", "notice"}
         "uploader_key": 0,
         "pending_prompt": None,
-        "custom_api_key": "",
-        "use_custom_key": False,
-        "key_status": None,     # None | ("ok", msg) | ("err", msg)
         "query_emb_cache": {},  # (embed_model, query) -> np.ndarray
         "scope_doc": "All documents",
         "discovered_models": {},  # key_hash -> (gen_models, emb_models)
         "last_used_model": None,
+        "search_web": True,
+        "search_mode": WEB_MODES[0],
+        "question_count": 0,
+        "session_files_count": 0,
+        "session_upload_bytes": 0,
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
 
 
-def get_env_api_key() -> str:
+def _clean_secret(val: object) -> str:
+    if val is None:
+        return ""
+    return str(val).strip().strip('"').strip("'")
+
+
+def get_server_api_key() -> str:
+    """Read GEMINI_API_KEY server-side: st.secrets -> env var -> local .env file."""
     try:
         if "GEMINI_API_KEY" in st.secrets:
-            return str(st.secrets["GEMINI_API_KEY"]).strip()
+            secret_val = _clean_secret(st.secrets["GEMINI_API_KEY"])
+            if secret_val:
+                return secret_val
     except Exception:
         pass
-    return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
+    env_val = _clean_secret(os.environ.get("GEMINI_API_KEY"))
+    if env_val:
+        return env_val
+
+    if load_dotenv is not None:
+        try:
+            load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=False)
+        except Exception:
+            pass
+        dotenv_val = _clean_secret(os.environ.get("GEMINI_API_KEY"))
+        if dotenv_val:
+            return dotenv_val
+
+    return ""
 
 
 @st.cache_resource(show_spinner=False)
 def get_client(api_key: str):
     return genai.Client(api_key=api_key)
-
-
-def test_api_connection(api_key: str) -> tuple[bool, str]:
-    try:
-        client = get_client(api_key)
-        models = list(client.models.list(config={"page_size": 10}))
-        return True, f"Verified ({len(models)} models accessible)"
-    except Exception as e:
-        return False, explain(e)
 
 
 def _model_rank(name: str) -> tuple:
@@ -1400,8 +1495,14 @@ def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
     unique_items: list[tuple[str, bytes]] = []
     seen_hashes: set[str] = set()
     skipped: list[str] = []
+    size_rejected: list[str] = []
+    max_file_bytes = MAX_UPLOAD_MB * 1024 * 1024
+    max_session_bytes = MAX_SESSION_UPLOAD_MB * 1024 * 1024
 
     for name, data in items:
+        if len(data) > max_file_bytes:
+            size_rejected.append(f"{name} (>{MAX_UPLOAD_MB} MB)")
+            continue
         doc_id = hashlib.sha1(data).hexdigest()[:12]
         if doc_id in existing_docs or doc_id in seen_hashes:
             skipped.append(name)
@@ -1409,8 +1510,25 @@ def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
         seen_hashes.add(doc_id)
         unique_items.append((name, data))
 
+    if size_rejected:
+        st.warning(f"Skipped oversized files (limit {MAX_UPLOAD_MB} MB/file): {', '.join(size_rejected)}")
+
     if not unique_items:
-        st.info(f"Already in library: {', '.join(skipped)}")
+        if skipped:
+            st.info(f"Already in library: {', '.join(skipped)}")
+        return False
+
+    remaining_slots = MAX_FILES_PER_SESSION - st.session_state.session_files_count
+    if remaining_slots <= 0:
+        st.warning(f"Session file upload limit reached ({MAX_FILES_PER_SESSION} files per session).")
+        return False
+    if len(unique_items) > remaining_slots:
+        st.warning(f"Only {remaining_slots} more file(s) allowed this session (limit {MAX_FILES_PER_SESSION}).")
+        unique_items = unique_items[:remaining_slots]
+
+    incoming_bytes = sum(len(d) for _, d in unique_items)
+    if st.session_state.session_upload_bytes + incoming_bytes > max_session_bytes:
+        st.warning(f"Session total upload size limit reached ({MAX_SESSION_UPLOAD_MB} MB per session).")
         return False
 
     progress = st.progress(0.0, text="Parsing documents in parallel...")
@@ -1476,6 +1594,9 @@ def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
     # Step 3: Commit atomically on main thread
     st.session_state.emb = vecs if emb is None else np.vstack([emb, vecs])
     st.session_state.chunks.extend(all_new_chunks)
+    accepted_names = {d["name"] for d in parsed_docs}
+    st.session_state.session_files_count += len(parsed_docs)
+    st.session_state.session_upload_bytes += sum(len(data) for name, data in unique_items if name in accepted_names)
     total_sec = time.perf_counter() - t_start
     for d in parsed_docs:
         st.session_state.docs[d["doc_id"]] = {
@@ -1526,28 +1647,61 @@ SYSTEM_PROMPT = (
     "Structure answers cleanly using concise paragraphs, bold key terms, or bullet points."
 )
 
+SYSTEM_PROMPT_WEB = (
+    "You answer questions accurately using Google Search web results. "
+    "Be concise, factual, and structure answers cleanly using short paragraphs, bold key terms, or bullet points. "
+    "If search results do not provide enough evidence, say so clearly and do not guess."
+)
+
+SYSTEM_PROMPT_COMBINED = (
+    "You answer questions accurately using both the numbered document context passages provided "
+    "and Google Search web results. "
+    "Cite supporting document passages inline using their exact bracket numbers like [1] or [2]. "
+    "Do not invent citation numbers for web results; web citations are linked automatically. "
+    "Structure answers cleanly using concise paragraphs, bold key terms, or bullet points."
+)
+
+
+def _is_rate_or_auth_error(e: Exception) -> bool:
+    m = str(e)
+    low = m.lower()
+    return any(
+        k in m or k in low
+        for k in ("API key", "API_KEY_INVALID", "401", "403", "429", "RESOURCE_EXHAUSTED", "quota", "rate limit")
+    )
+
 
 def explain(e: Exception) -> str:
     m = str(e)
+    low = m.lower()
     if any(k in m for k in ("API key", "API_KEY_INVALID", "401", "403")):
-        return "The Gemini API key was rejected. Check or verify your key in the sidebar."
-    if "429" in m or "RESOURCE_EXHAUSTED" in m:
-        return "Rate or quota limit reached. Wait briefly and retry, or choose a Flash/Lite model."
+        return "API authentication failed. Please contact the app owner to check the server-side GEMINI_API_KEY configuration."
+    if "429" in m or "RESOURCE_EXHAUSTED" in m or "quota" in low or "rate limit" in low:
+        return "The service is busy, please try again in a minute."
     if "404" in m or "NOT_FOUND" in m:
-        return f"The selected model was not found ({m[:180]}). Choose an available model under Settings."
+        return f"The selected model was not found ({m[:180]}). Choose an available model under Engine & Model Settings."
     if any(k in m for k in ("getaddrinfo", "gaierror", "11001", "ConnectError", "APIConnectionError")):
         return "Cannot reach Gemini API servers (DNS/network error). Check your internet, proxy, or VPN and retry."
     return f"Request failed: {m[:320]}"
 
 
-def _build_gen_config(model: str, temperature: float, speed_mode: str, system_instruction: str | None = None, max_tokens: int | None = None):
+def _build_gen_config(
+    model: str,
+    temperature: float,
+    speed_mode: str,
+    system_instruction: str | None = None,
+    max_tokens: int | None = None,
+    tools: list | None = None,
+):
     kwargs: dict = {"temperature": temperature}
     if system_instruction:
         kwargs["system_instruction"] = system_instruction
     if max_tokens:
         kwargs["max_output_tokens"] = max_tokens
+    if tools:
+        kwargs["tools"] = tools
 
-    # Tune thinking budget for ultra-fast TTFB when Fast mode is active on Flash models
+    # Tune thinking budget for ultra-fast TTFB when Instant mode is active on Flash models
     m_low = model.lower()
     if speed_mode == "Instant" and "flash" in m_low:
         kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
@@ -1590,11 +1744,28 @@ def _get_query_embedding(client, embed_model: str, query: str, cache: dict) -> n
     return vec
 
 
-def retrieve_parallel(client, cfg: dict, history: list[dict], prompt: str) -> tuple[list[tuple[int, float]], str, float]:
+def retrieve_parallel(
+    client,
+    cfg: dict,
+    history: list[dict],
+    prompt: str,
+    search_docs: bool = True,
+) -> tuple[list[tuple[int, float]], str, float]:
     """Run query rewrite + embedding concurrently, then hybrid semantic + lexical search."""
     t0 = time.perf_counter()
     cache = st.session_state.query_emb_cache
     use_condense = bool(cfg["followups"] and history)
+    emb = st.session_state.emb
+    chunks = st.session_state.chunks
+    has_index = search_docs and emb is not None and bool(chunks)
+
+    if not has_index:
+        if use_condense:
+            avail_gen = cfg.get("avail_models") or []
+            search_query = _condense_query(client, cfg["model"], history, prompt, avail_gen)
+        else:
+            search_query = prompt
+        return [], search_query, time.perf_counter() - t0
 
     if use_condense:
         # Execute raw-query embedding and follow-up condensation simultaneously
@@ -1612,11 +1783,6 @@ def retrieve_parallel(client, cfg: dict, history: list[dict], prompt: str) -> tu
     else:
         search_query = prompt
         q_vec = _get_query_embedding(client, cfg["embed_model"], prompt, cache)
-
-    emb = st.session_state.emb
-    chunks = st.session_state.chunks
-    if emb is None or not chunks:
-        return [], search_query, time.perf_counter() - t0
 
     # Pure semantic cosine similarity (vectorized C/BLAS speed)
     cos_sims = emb @ q_vec
@@ -1659,12 +1825,154 @@ def retrieve_parallel(client, cfg: dict, history: list[dict], prompt: str) -> tu
     return hits, search_query, time.perf_counter() - t0
 
 
-def _open_stream(client, model: str, contents: str, cfg: dict):
+def _collect_grounding(part, grounding_state: dict | None) -> None:
+    """Capture Google Search grounding metadata from streamed response chunks."""
+    if grounding_state is None or part is None:
+        return
+    cands = getattr(part, "candidates", None) or []
+    if not cands:
+        return
+    gm = getattr(cands[0], "grounding_metadata", None)
+    if gm is None:
+        return
+    chunks = getattr(gm, "grounding_chunks", None)
+    if chunks:
+        grounding_state["chunks"] = list(chunks)
+    supports = getattr(gm, "grounding_supports", None)
+    if supports:
+        grounding_state["supports"] = list(supports)
+    queries = getattr(gm, "web_search_queries", None)
+    if queries:
+        grounding_state["queries"] = list(queries)
+
+
+def extract_web_sources(grounding_state: dict, start_n: int = 1) -> tuple[list[dict], dict[int, int]]:
+    """Build numbered Web source cards and chunk-index -> citation-number map."""
+    raw_chunks = grounding_state.get("chunks") or []
+    supports = grounding_state.get("supports") or []
+    sources: list[dict] = []
+    url_to_num: dict[str, int] = {}
+    chunk_to_num: dict[int, int] = {}
+
+    # Collect brief snippets per source number from grounding supports
+    snippets_by_num: dict[int, list[str]] = {}
+    next_n = start_n
+
+    for idx, ch in enumerate(raw_chunks):
+        web = getattr(ch, "web", None)
+        if web is None:
+            continue
+        uri = (getattr(web, "uri", None) or "").strip()
+        title = (getattr(web, "title", None) or "").strip()
+        domain = (getattr(web, "domain", None) or "").strip()
+        if not uri and not title:
+            continue
+        dedupe_key = uri or title
+        if dedupe_key in url_to_num:
+            chunk_to_num[idx] = url_to_num[dedupe_key]
+            continue
+        num = next_n
+        next_n += 1
+        url_to_num[dedupe_key] = num
+        chunk_to_num[idx] = num
+        sources.append(
+            {
+                "n": num,
+                "type": "web",
+                "title": title or domain or uri,
+                "url": uri,
+                "domain": domain,
+                "text": "",
+            }
+        )
+
+    for sup in supports:
+        seg = getattr(sup, "segment", None)
+        seg_text = (getattr(seg, "text", None) or "").strip() if seg else ""
+        if not seg_text:
+            continue
+        for c_idx in getattr(sup, "grounding_chunk_indices", None) or []:
+            num = chunk_to_num.get(c_idx)
+            if num is not None:
+                bucket = snippets_by_num.setdefault(num, [])
+                if seg_text not in bucket and len(" ".join(bucket)) < 450:
+                    bucket.append(seg_text)
+
+    for src in sources:
+        joined = " ".join(snippets_by_num.get(src["n"], []))
+        src["text"] = joined[:450]
+    return sources, chunk_to_num
+
+
+def inject_web_citations(answer: str, grounding_state: dict, chunk_to_num: dict[int, int]) -> str:
+    """Insert consistent [n] inline citations for grounded web segments."""
+    if not answer or not chunk_to_num:
+        return answer
+    supports = grounding_state.get("supports") or []
+    if not supports:
+        return answer
+
+    answer_bytes = answer.encode("utf-8")
+    inserts: dict[int, list[int]] = {}
+
+    for sup in supports:
+        seg = getattr(sup, "segment", None)
+        if seg is None:
+            continue
+        nums = sorted({chunk_to_num[i] for i in (getattr(sup, "grounding_chunk_indices", None) or []) if i in chunk_to_num})
+        if not nums:
+            continue
+
+        char_pos: int | None = None
+        end_idx = getattr(seg, "end_index", None)
+        seg_text = (getattr(seg, "text", None) or "").strip()
+
+        if isinstance(end_idx, int) and 0 < end_idx <= len(answer_bytes):
+            prefix = answer_bytes[:end_idx].decode("utf-8", errors="ignore")
+            candidate_pos = len(prefix)
+            if not seg_text or seg_text[-12:] in answer[max(0, candidate_pos - len(seg_text) - 8) : candidate_pos + 4]:
+                char_pos = candidate_pos
+
+        if char_pos is None and seg_text:
+            found = answer.find(seg_text)
+            if found != -1:
+                char_pos = found + len(seg_text)
+
+        if char_pos is not None:
+            bucket = inserts.setdefault(char_pos, [])
+            for n in nums:
+                if n not in bucket:
+                    bucket.append(n)
+
+    if not inserts:
+        return answer
+
+    out = answer
+    for pos in sorted(inserts.keys(), reverse=True):
+        nums = sorted(inserts[pos])
+        marker = "".join(f"[{n}]" for n in nums)
+        window = out[max(0, pos - 8) : min(len(out), pos + 8)]
+        if marker in window:
+            continue
+        out = out[:pos] + marker + out[pos:]
+    return out
+
+
+def _open_stream(
+    client,
+    model: str,
+    contents: str,
+    cfg: dict,
+    system_instruction: str = SYSTEM_PROMPT,
+    use_web: bool = False,
+):
+    tools = [types.Tool(google_search=types.GoogleSearch())] if use_web else None
     gen_cfg = _build_gen_config(
         model,
         cfg["temperature"],
         cfg["speed_mode"],
-        system_instruction=SYSTEM_PROMPT,
+        system_instruction=system_instruction,
+        tools=tools,
     )
     try:
         it = iter(client.models.generate_content_stream(model=model, contents=contents, config=gen_cfg))
@@ -1674,23 +1982,59 @@ def _open_stream(client, model: str, contents: str, cfg: dict):
         msg = str(e)
         if "404" in msg or "NOT_FOUND" in msg:
             raise
-        # Retry without thinking_config if model rejects it
-        fallback_cfg = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=cfg["temperature"],
-        )
-        it = iter(client.models.generate_content_stream(model=model, contents=contents, config=fallback_cfg))
-        first = next(it, None)
-        return first, it
+        # Retry without thinking_config if model rejects it, preserving tools
+        if "thinking" in msg.lower():
+            fallback_cfg = types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                temperature=cfg["temperature"],
+                tools=tools,
+            )
+            it = iter(client.models.generate_content_stream(model=model, contents=contents, config=fallback_cfg))
+            first = next(it, None)
+            return first, it
+        raise
 
 
-def stream_answer(client, cfg: dict, question: str, passages: list[dict], history: list[dict]):
-    ctx = "\n\n".join(
-        f"[{n}] ({c['doc']}{', page ' + str(c['page']) if c['page'] else ''})\n{c['text']}"
-        for n, c in enumerate(passages, 1)
-    )
+def stream_answer(
+    client,
+    cfg: dict,
+    question: str,
+    passages: list[dict],
+    history: list[dict],
+    mode_type: str = "docs",
+    search_query: str | None = None,
+    grounding_state: dict | None = None,
+):
     convo = "\n".join(f"{m['role']}: {m['content'][:700]}" for m in history[-6:]) or "(none)"
-    contents = f"Context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
+    use_web = mode_type in ("web", "combined")
+
+    if mode_type == "web":
+        sys_inst = SYSTEM_PROMPT_WEB
+        q_block = (
+            f"Standalone search query: {search_query}\nUser question: {question}"
+            if search_query and search_query.strip().lower() != question.strip().lower()
+            else f"Question: {question}"
+        )
+        contents = f"Conversation so far:\n{convo}\n\n{q_block}"
+    elif mode_type == "combined":
+        sys_inst = SYSTEM_PROMPT_COMBINED
+        ctx = "\n\n".join(
+            f"[{n}] ({c['doc']}{', page ' + str(c['page']) if c['page'] else ''})\n{c['text']}"
+            for n, c in enumerate(passages, 1)
+        )
+        q_block = (
+            f"Standalone search query: {search_query}\nUser question: {question}"
+            if search_query and search_query.strip().lower() != question.strip().lower()
+            else f"Question: {question}"
+        )
+        contents = f"Document context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\n{q_block}"
+    else:
+        sys_inst = SYSTEM_PROMPT
+        ctx = "\n\n".join(
+            f"[{n}] ({c['doc']}{', page ' + str(c['page']) if c['page'] else ''})\n{c['text']}"
+            for n, c in enumerate(passages, 1)
+        )
+        contents = f"Context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
 
     avail = cfg.get("avail_models") or ANSWER_MODELS
     candidates = [cfg["model"]] + [m for m in avail if m != cfg["model"]]
@@ -1699,7 +2043,14 @@ def stream_answer(client, cfg: dict, question: str, passages: list[dict], histor
 
     for cand in candidates[:5]:
         try:
-            first_part, stream_iter = _open_stream(client, cand, contents, cfg)
+            first_part, stream_iter = _open_stream(
+                client,
+                cand,
+                contents,
+                cfg,
+                system_instruction=sys_inst,
+                use_web=use_web,
+            )
             used_model = cand
             break
         except Exception as e:
@@ -1717,11 +2068,13 @@ def stream_answer(client, cfg: dict, question: str, passages: list[dict], histor
     if used_model != cfg["model"]:
         yield f"*Using `{used_model}` (`{cfg['model']}` was unavailable)*\n\n"
     if first_part is not None:
+        _collect_grounding(first_part, grounding_state)
         txt = getattr(first_part, "text", None)
         if txt:
             yielded = True
             yield txt
     for part in stream_iter:
+        _collect_grounding(part, grounding_state)
         txt = getattr(part, "text", None)
         if txt:
             yielded = True
@@ -1734,107 +2087,121 @@ def stream_answer(client, cfg: dict, question: str, passages: list[dict], histor
 # UI Components
 # --------------------------------------------------------------------------
 
+def _render_answer_badge(source_mode: str | None) -> None:
+    if not source_mode:
+        return
+    cls = "fo-answer-badge"
+    if source_mode == "Web":
+        cls += " fo-answer-badge-web"
+    elif source_mode == "Documents + Web":
+        cls += " fo-answer-badge-mix"
+    st.markdown(
+        f'<div class="{cls}">Answered from: {html.escape(source_mode)}</div>',
+        unsafe_allow_html=True,
+    )
+
+
 def render_sources(sources: list[dict]) -> None:
     if not sources:
         return
     with st.expander(f"Retrieved Sources ({len(sources)})", expanded=False):
         for s in sources:
-            pct = int(round(max(0.0, min(1.0, s["score"])) * 100))
-            loc = html.escape(s["doc"]) + (f" · Page {s['page']}" if s["page"] else "")
-            body = html.escape(s["text"][:850].replace("\n", " "))
-            more = "..." if len(s["text"]) > 850 else ""
-            st.markdown(
-                f'<div class="src-card">'
-                f'<div class="src-top"><span class="src-id">{s["n"]}</span>'
-                f'<span class="src-name">{loc}</span>'
-                f'<span class="src-score">{pct}% match</span></div>'
-                f'<div class="src-bar"><div style="width:{pct}%"></div></div>'
-                f'<div class="src-text">{body}{more}</div>'
-                f'</div>',
-                unsafe_allow_html=True,
-            )
+            src_type = s.get("type", "document")
+            if src_type == "web":
+                title = html.escape(s.get("title") or s.get("url") or "Web result")
+                raw_url = (s.get("url") or "").strip()
+                safe_url = html.escape(raw_url, quote=True)
+                snippet = html.escape((s.get("text") or "").replace("\n", " ")[:450])
+                more = "..." if len(s.get("text") or "") > 450 else ""
+                name_html = (
+                    f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">{title}</a>'
+                    if safe_url
+                    else title
+                )
+                url_html = f'<div class="src-url">{safe_url}</div>' if safe_url else ""
+                text_html = f'<div class="src-text">{snippet}{more}</div>' if snippet else ""
+                st.markdown(
+                    f'<div class="src-card">'
+                    f'<div class="src-top"><span class="src-id">{s["n"]}</span>'
+                    f'<span class="src-type src-type-web">Web</span>'
+                    f'<span class="src-name">{name_html}</span></div>'
+                    f'{url_html}'
+                    f'{text_html}'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                pct = int(round(max(0.0, min(1.0, s.get("score", 0.0))) * 100))
+                loc = html.escape(s["doc"]) + (f" · Page {s['page']}" if s.get("page") else "")
+                body = html.escape(s["text"][:850].replace("\n", " "))
+                more = "..." if len(s["text"]) > 850 else ""
+                st.markdown(
+                    f'<div class="src-card">'
+                    f'<div class="src-top"><span class="src-id">{s["n"]}</span>'
+                    f'<span class="src-type">Document</span>'
+                    f'<span class="src-name">{loc}</span>'
+                    f'<span class="src-score">{pct}% match</span></div>'
+                    f'<div class="src-bar"><div style="width:{pct}%"></div></div>'
+                    f'<div class="src-text">{body}{more}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
 
 
 def transcript_markdown() -> str:
     lines = ["# Folio Conversation", ""]
     for m in st.session_state.messages:
         who = "You" if m["role"] == "user" else "Folio"
-        lines += [f"### {who}", "", m["content"], ""]
+        lines.append(f"### {who}")
+        if m["role"] == "assistant" and m.get("source_mode"):
+            lines.append(f"*Answered from: {m['source_mode']}*")
+        lines += ["", m["content"], ""]
         if m.get("sources"):
             lines.append("**Sources:**")
             for s in m["sources"]:
-                loc = s["doc"] + (f", page {s['page']}" if s["page"] else "")
-                lines.append(f"- [{s['n']}] {loc} ({int(round(s['score'] * 100))}%)")
+                if s.get("type") == "web":
+                    title = s.get("title") or s.get("url") or "Web result"
+                    url = s.get("url") or ""
+                    if url:
+                        lines.append(f"- [{s['n']}] [Web] [{title}]({url}) — {url}")
+                    else:
+                        lines.append(f"- [{s['n']}] [Web] {title}")
+                else:
+                    loc = s["doc"] + (f", page {s['page']}" if s.get("page") else "")
+                    lines.append(f"- [{s['n']}] [Document] {loc} ({int(round(s.get('score', 0.0) * 100))}%)")
             lines.append("")
     return "\n".join(lines)
 
 
-def sidebar() -> dict:
+def sidebar(api_key: str) -> dict:
     with st.sidebar:
         st.markdown(
             '<div class="fo-brand-wrap">'
             '<div class="fo-logo">F</div>'
             '<div><div class="fo-brand">Folio</div></div>'
             '</div>'
-            '<div class="fo-brand-sub">Multi-threaded RAG Workspace</div>',
+            '<div class="fo-brand-sub">Document &amp; Web RAG Workspace</div>',
             unsafe_allow_html=True,
         )
 
-        # Connection
-        st.markdown('<div class="fo-side-title">API Connection</div>', unsafe_allow_html=True)
-        env_key = get_env_api_key()
-        if env_key and not st.session_state.use_custom_key:
-            key = env_key
-            st.markdown(
-                '<div class="fo-pill fo-pill-ok"><span class="fo-dot"></span>Environment key active</div>',
-                unsafe_allow_html=True,
-            )
-            if st.button("Use custom key instead", key="btn_use_custom"):
-                st.session_state.use_custom_key = True
-                st.session_state.key_status = None
-                st.rerun()
-        else:
-            typed_key = st.text_input(
-                "Gemini API key",
-                value=st.session_state.custom_api_key,
-                type="password",
-                placeholder="Paste AIza... key",
-                help="Stored only in this browser session.",
-            )
-            cleaned_key = typed_key.strip().strip('"').strip("'")
-            if cleaned_key != st.session_state.custom_api_key:
-                st.session_state.key_status = None
-            st.session_state.custom_api_key = cleaned_key
-            key = st.session_state.custom_api_key
-            if key:
-                st.markdown(
-                    '<div class="fo-pill fo-pill-ok"><span class="fo-dot"></span>Session key ready</div>',
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(
-                    '<div class="fo-pill fo-pill-warn"><span class="fo-dot"></span>API key required</div>',
-                    unsafe_allow_html=True,
-                )
-            if env_key:
-                if st.button("Revert to environment key", key="btn_use_env"):
-                    st.session_state.use_custom_key = False
-                    st.session_state.key_status = None
-                    st.rerun()
+        # Web Search Controls
+        st.markdown('<div class="fo-side-title">Search Sources</div>', unsafe_allow_html=True)
+        search_web = st.toggle(
+            "Search the web",
+            key="search_web",
+            help="Use Gemini Google Search grounding when answering questions.",
+        )
+        search_mode = st.radio(
+            "Search mode",
+            WEB_MODES,
+            key="search_mode",
+            disabled=not search_web,
+        )
+        effective_mode = search_mode if search_web else "Documents only"
+        if not search_web:
+            st.caption("Web search is off (using Documents only).")
 
-        if key:
-            if st.button("Verify API key", icon=":material/verified:", key="btn_verify_key"):
-                with st.spinner("Checking Gemini API..."):
-                    ok, msg = test_api_connection(key)
-                st.session_state.key_status = ("ok" if ok else "err", msg)
-            if st.session_state.key_status:
-                kind, msg = st.session_state.key_status
-                if kind == "ok":
-                    st.success(msg)
-                else:
-                    st.error(msg)
-
-        avail_gen, avail_emb = get_discovered_models(key)
+        avail_gen, avail_emb = get_discovered_models(api_key)
 
         # Performance & Model Settings
         with st.expander("Engine & Model Settings", expanded=False):
@@ -1854,10 +2221,9 @@ def sidebar() -> dict:
                 else embed_choice
             )
 
-            if key:
-                if st.button("Refresh available models", icon=":material/sync:", key="btn_refresh_models"):
-                    get_discovered_models(key, force_refresh=True)
-                    st.rerun()
+            if st.button("Refresh available models", icon=":material/sync:", key="btn_refresh_models"):
+                get_discovered_models(api_key, force_refresh=True)
+                st.rerun()
 
             speed_mode = st.select_slider(
                 "Response speed",
@@ -1883,9 +2249,12 @@ def sidebar() -> dict:
             key=f"uploader_{st.session_state.uploader_key}",
             label_visibility="collapsed",
         )
+        st.caption(
+            f"Limits: max {MAX_FILES_PER_SESSION} files/session · {MAX_UPLOAD_MB} MB/file"
+        )
 
         cfg = {
-            "key": key,
+            "key": api_key,
             "model": model.strip(),
             "embed_model": embed_model.strip(),
             "avail_models": avail_gen,
@@ -1900,21 +2269,20 @@ def sidebar() -> dict:
             "followups": followups,
             "show_sources": show_sources,
             "scope_doc": st.session_state.scope_doc,
+            "search_web": search_web,
+            "search_mode": effective_mode,
         }
 
         if st.button(
             f"Index {len(files)} file(s)" if files else "Index selected files",
             type="primary",
             icon=":material/bolt:",
-            disabled=not files or not key,
+            disabled=not files,
             key="btn_index_sidebar",
         ):
             items = [(f.name, f.getvalue()) for f in files]
-            if ingest_items(get_client(key), items, cfg):
+            if ingest_items(get_client(api_key), items, cfg):
                 st.rerun()
-
-        if files and not key:
-            st.caption("Add your Gemini API key above to index these files.")
 
         if len(st.session_state.docs) > 1:
             doc_names = ["All documents"] + [d["name"] for d in st.session_state.docs.values()]
@@ -1957,6 +2325,10 @@ def sidebar() -> dict:
 
         # Conversation Controls
         st.markdown('<div class="fo-side-title">Conversation</div>', unsafe_allow_html=True)
+        st.caption(
+            f"Session usage: {st.session_state.question_count}/{MAX_QUESTIONS_PER_SESSION} questions · "
+            f"{st.session_state.session_files_count}/{MAX_FILES_PER_SESSION} files"
+        )
         if st.session_state.messages:
             st.download_button(
                 "Export Markdown",
@@ -1999,8 +2371,8 @@ def header(cfg: dict) -> None:
         '<div class="fo-hero-top">'
         '<div>'
         '<h1 class="fo-title">Folio</h1>'
-        '<p class="fo-sub">Multi-threaded document intelligence with hybrid retrieval, '
-        'live streaming, and verifiable passage citations.</p>'
+        '<p class="fo-sub">Multi-threaded document &amp; web intelligence with hybrid retrieval, '
+        'Google Search grounding, live streaming, and verifiable citations.</p>'
         '</div>'
         f'<div class="fo-badge-live"><span class="fo-dot"></span>{html.escape(cfg["speed_mode"])} · {cfg["workers"]} Threads</div>'
         '</div>'
@@ -2016,15 +2388,23 @@ def header(cfg: dict) -> None:
 
 
 def empty_state(cfg: dict) -> None:
+    web_enabled = cfg["search_mode"] != "Documents only"
+    heading = "Ask anything or add documents" if web_enabled else "Add documents to start querying"
+    intro = (
+        "Ask a question below right away using live web search, or drop PDF, DOCX, TXT, or Markdown files "
+        "below or in the sidebar for grounded document Q&amp;A."
+        if web_enabled
+        else "Drop PDF, DOCX, TXT, or Markdown files below or in the sidebar. Folio extracts and embeds "
+        "your passages concurrently across worker threads for instant search."
+    )
     st.markdown(
         '<div class="fo-empty">'
-        '<h3>Add documents to start querying</h3>'
-        '<p>Drop PDF, DOCX, TXT, or Markdown files below or in the sidebar. Folio extracts and embeds '
-        'your passages concurrently across worker threads for instant search.</p>'
+        f'<h3>{heading}</h3>'
+        f'<p>{intro}</p>'
         '<div class="fo-feature-grid">'
         '<div class="fo-feature"><b>Parallel Indexing</b><span>Multi-threaded parsing &amp; batch embeddings with smart retries.</span></div>'
-        '<div class="fo-feature"><b>Hybrid Search</b><span>Blends semantic cosine similarity with exact term matching.</span></div>'
-        '<div class="fo-feature"><b>Grounded Citations</b><span>Every answer links directly to scored source passages.</span></div>'
+        '<div class="fo-feature"><b>Hybrid + Web Search</b><span>Blends document vector retrieval with Google Search grounding.</span></div>'
+        '<div class="fo-feature"><b>Grounded Citations</b><span>Every answer links directly to scored passages and web sources.</span></div>'
         '</div>'
         '</div>',
         unsafe_allow_html=True,
@@ -2044,30 +2424,24 @@ def empty_state(cfg: dict) -> None:
                 f"Index {len(main_files)} uploaded file(s)",
                 type="primary",
                 icon=":material/bolt:",
-                disabled=not cfg["key"],
                 use_container_width=True,
                 key="btn_index_main",
             ):
                 items = [(f.name, f.getvalue()) for f in main_files]
                 if ingest_items(get_client(cfg["key"]), items, cfg):
                     st.rerun()
-            if not cfg["key"]:
-                st.caption("Enter your Gemini API key in the sidebar to index.")
     with col_demo:
         st.markdown("<div style='height: 0.35rem'></div>", unsafe_allow_html=True)
         if st.button(
             "Load sample guide",
             icon=":material/auto_stories:",
-            disabled=not cfg["key"],
             use_container_width=True,
             key="btn_load_sample",
-            help="Loads a built-in architecture guide so you can test Q&A immediately.",
+            help="Loads a built-in architecture guide so you can test document Q&A immediately.",
         ):
             items = [(SAMPLE_DOC_NAME, SAMPLE_DOC_CONTENT.encode("utf-8"))]
             if ingest_items(get_client(cfg["key"]), items, cfg):
                 st.rerun()
-        if not cfg["key"]:
-            st.caption("Requires API key")
 
 
 SUGGESTIONS = [
@@ -2076,9 +2450,180 @@ SUGGESTIONS = [
     "What conclusions or recommendations are given?",
 ]
 
+WEB_SUGGESTIONS = [
+    "What are the latest Python 3.13 features?",
+    "Compare vector search and BM25 hybrid retrieval",
+    "What is Streamlit Community Cloud?",
+]
+
 
 def _queue_prompt(text: str) -> None:
     st.session_state.pending_prompt = text
+
+
+def _render_missing_key_notice() -> None:
+    st.markdown(
+        '<div class="fo-hero">'
+        '<div class="fo-hero-top">'
+        '<div>'
+        '<h1 class="fo-title">Folio</h1>'
+        '<p class="fo-sub">Document &amp; Web Q&amp;A powered by Gemini.</p>'
+        '</div>'
+        '</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.error("The app owner has not configured GEMINI_API_KEY")
+    st.markdown(
+        """
+**Administrator setup steps:**
+
+1. **Local (Streamlit secrets):** Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and set:
+   ```toml
+   GEMINI_API_KEY = "your_key_here"
+   ```
+2. **Local (`.env` or environment variable):** Create a `.env` file with `GEMINI_API_KEY=your_key_here`, or export `GEMINI_API_KEY` in your shell before running `streamlit run app.py`.
+3. **Streamlit Community Cloud:** Open your app **Settings → Secrets** and add `GEMINI_API_KEY = "your_key_here"`.
+        """
+    )
+
+
+def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str, list[dict], str, str | None, str | None]:
+    """Execute retrieval and/or web search for one user question."""
+    t_total = time.perf_counter()
+    effective_mode = cfg["search_mode"]
+    has_docs = bool(st.session_state.docs)
+    search_docs = has_docs and effective_mode in ("Documents first, web as fallback", "Documents + web", "Documents only")
+
+    status_label = "Searching documents..." if search_docs else "Preparing search query..."
+    with st.status(status_label, expanded=False) as status:
+        hits, search_query, search_sec = retrieve_parallel(client, cfg, history, prompt, search_docs=search_docs)
+        if search_docs:
+            if hits:
+                status.update(label=f"Matched {len(hits)} passages in {int(search_sec * 1000)}ms", state="complete")
+            else:
+                lbl = "No document matches; switching to web search" if effective_mode != "Documents only" else "No matching passages above threshold"
+                status.update(label=lbl, state="complete")
+        else:
+            status.update(label="Searching the web with Google Search...", state="complete")
+
+    doc_passages = [st.session_state.chunks[i] for i, _ in hits]
+    doc_sources = [
+        {"n": n, "type": "document", "doc": c["doc"], "page": c["page"], "score": s, "text": c["text"]}
+        for n, (c, (_, s)) in enumerate(zip(doc_passages, hits), 1)
+    ]
+
+    grounding_state: dict = {}
+    sources: list[dict] = []
+    source_mode: str | None = None
+    notice: str | None = None
+    answer = ""
+
+    if effective_mode == "Documents only":
+        if not doc_passages:
+            answer = (
+                "No passages in your documents matched closely enough. "
+                "Try rephrasing your question, lowering **Minimum match threshold** in Engine & Model Settings, "
+                "or enabling **Search the web**."
+            )
+            st.markdown(answer)
+            source_mode = "Documents"
+            meta_text = f"0 matches · {int(search_sec * 1000)}ms search"
+            return answer, [], meta_text, source_mode, None
+        answer = str(st.write_stream(stream_answer(client, cfg, prompt, doc_passages, history, mode_type="docs")) or "")
+        sources = doc_sources
+        source_mode = "Documents"
+
+    elif effective_mode == "Documents first, web as fallback":
+        if doc_passages:
+            answer = str(st.write_stream(stream_answer(client, cfg, prompt, doc_passages, history, mode_type="docs")) or "")
+            sources = doc_sources
+            source_mode = "Documents"
+        else:
+            try:
+                answer = str(
+                    st.write_stream(
+                        stream_answer(
+                            client,
+                            cfg,
+                            prompt,
+                            [],
+                            history,
+                            mode_type="web",
+                            search_query=search_query,
+                            grounding_state=grounding_state,
+                        )
+                    )
+                    or ""
+                )
+                web_sources, chunk_to_num = extract_web_sources(grounding_state, start_n=1)
+                answer = inject_web_citations(answer, grounding_state, chunk_to_num)
+                sources = web_sources
+                source_mode = "Web"
+            except Exception as web_err:
+                if _is_rate_or_auth_error(web_err):
+                    raise
+                notice = "Web search is unavailable right now; fell back to documents-only mode."
+                st.info(notice)
+                answer = (
+                    "Web search is currently unavailable, and no uploaded document passages matched your question. "
+                    "Please try again shortly or upload relevant documents."
+                )
+                st.markdown(answer)
+                sources = []
+                source_mode = "Documents"
+
+    else:  # "Documents + web"
+        mode_type = "combined" if doc_passages else "web"
+        try:
+            answer = str(
+                st.write_stream(
+                    stream_answer(
+                        client,
+                        cfg,
+                        prompt,
+                        doc_passages,
+                        history,
+                        mode_type=mode_type,
+                        search_query=search_query,
+                        grounding_state=grounding_state,
+                    )
+                )
+                or ""
+            )
+            web_sources, chunk_to_num = extract_web_sources(grounding_state, start_n=len(doc_sources) + 1)
+            answer = inject_web_citations(answer, grounding_state, chunk_to_num)
+            sources = doc_sources + web_sources
+            if doc_sources and web_sources:
+                source_mode = "Documents + Web"
+            elif web_sources or not doc_sources:
+                source_mode = "Web"
+            else:
+                source_mode = "Documents"
+        except Exception as web_err:
+            if _is_rate_or_auth_error(web_err):
+                raise
+            notice = (
+                "Web search is unavailable right now; answering from uploaded documents only."
+                if doc_passages
+                else "Web search is unavailable right now; fell back to documents-only mode."
+            )
+            st.info(notice)
+            if doc_passages:
+                answer = str(
+                    st.write_stream(stream_answer(client, cfg, prompt, doc_passages, history, mode_type="docs")) or ""
+                )
+                sources = doc_sources
+            else:
+                answer = "Web search is currently unavailable, and no documents are uploaded."
+                st.markdown(answer)
+                sources = []
+            source_mode = "Documents"
+
+    total_sec = time.perf_counter() - t_total
+    used = cfg.get("_used_model") or cfg["model"]
+    meta_text = f"{used} · {len(sources)} sources · search {int(search_sec * 1000)}ms · total {total_sec:.2f}s"
+    return answer, sources, meta_text, source_mode, notice
 
 
 # --------------------------------------------------------------------------
@@ -2087,7 +2632,7 @@ def _queue_prompt(text: str) -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="Folio · Fast Document RAG",
+        page_title="Folio · Document & Web RAG",
         page_icon=":material/menu_book:",
         layout="wide",
         initial_sidebar_state="expanded",
@@ -2096,27 +2641,43 @@ def main() -> None:
     inject_css(st.session_state.theme)
 
     if genai is None:
-        st.error("Missing dependency: `google-genai`. Run `pip install google-genai`.")
+        st.error("Missing dependency: `google-genai`. Run `pip install -r requirements.txt`.")
         st.stop()
 
-    cfg = sidebar()
+    api_key = get_server_api_key()
+    if not api_key:
+        _render_missing_key_notice()
+        st.stop()
+
+    cfg = sidebar(api_key)
     header(cfg)
 
-    ready = bool(st.session_state.docs) and bool(cfg["key"])
-    if not st.session_state.docs:
+    has_docs = bool(st.session_state.docs)
+    web_enabled = cfg["search_mode"] != "Documents only"
+    limit_reached = st.session_state.question_count >= MAX_QUESTIONS_PER_SESSION
+    ready = (has_docs or web_enabled) and not limit_reached
+
+    if not has_docs:
         empty_state(cfg)
-    elif not cfg["key"]:
-        st.warning("Enter your Gemini API key in the sidebar to query your indexed documents.")
 
     # Render conversation history
-    for idx, m in enumerate(st.session_state.messages):
+    for m in st.session_state.messages:
         avatar = ":material/person:" if m["role"] == "user" else ":material/auto_awesome:"
         with st.chat_message(m["role"], avatar=avatar):
+            if m["role"] == "assistant":
+                _render_answer_badge(m.get("source_mode"))
+                if m.get("notice"):
+                    st.info(m["notice"])
             st.markdown(m["content"])
             if m.get("meta"):
                 st.markdown(f'<div class="fo-msg-meta">{html.escape(m["meta"])}</div>', unsafe_allow_html=True)
             if m["role"] == "assistant" and cfg["show_sources"]:
                 render_sources(m.get("sources") or [])
+
+    if limit_reached:
+        st.warning(
+            f"Session limit of {MAX_QUESTIONS_PER_SESSION} questions reached. Refresh the page to start a new session."
+        )
 
     # Regenerate last response button
     if (
@@ -2133,9 +2694,10 @@ def main() -> None:
 
     # Suggestion chips before first message
     if ready and not st.session_state.messages and not st.session_state.pending_prompt:
+        chips = SUGGESTIONS if has_docs else WEB_SUGGESTIONS
         st.caption("Quick prompts")
-        cols = st.columns(len(SUGGESTIONS))
-        for col, text in zip(cols, SUGGESTIONS):
+        cols = st.columns(len(chips))
+        for col, text in zip(cols, chips):
             col.button(
                 text,
                 key=f"sg_{text}",
@@ -2144,7 +2706,12 @@ def main() -> None:
                 use_container_width=True,
             )
 
-    typed = st.chat_input("Ask anything about your documents...", disabled=not ready)
+    placeholder = (
+        "Ask about your documents or the web..."
+        if web_enabled
+        else "Ask anything about your documents..."
+    )
+    typed = st.chat_input(placeholder, disabled=not ready)
     if typed:
         st.session_state.pending_prompt = typed
         st.rerun()
@@ -2154,56 +2721,47 @@ def main() -> None:
         return
     st.session_state.pending_prompt = None
 
+    if st.session_state.question_count >= MAX_QUESTIONS_PER_SESSION:
+        st.warning(f"Session limit of {MAX_QUESTIONS_PER_SESSION} questions reached.")
+        return
+
+    st.session_state.question_count += 1
     client = get_client(cfg["key"])
     history = list(st.session_state.messages)
 
     with st.chat_message("user", avatar=":material/person:"):
         st.markdown(prompt)
 
-    sources, answer, meta_text = [], "", ""
-    t_total = time.perf_counter()
+    sources: list[dict] = []
+    answer = ""
+    meta_text = ""
+    source_mode: str | None = None
+    notice: str | None = None
 
     with st.chat_message("assistant", avatar=":material/auto_awesome:"):
         try:
-            with st.status("Searching documents...", expanded=False) as status:
-                hits, search_query, search_sec = retrieve_parallel(client, cfg, history, prompt)
-                if hits:
-                    status.update(
-                        label=f"Matched {len(hits)} passages in {int(search_sec * 1000)}ms",
-                        state="complete",
-                    )
-                else:
-                    status.update(label="No matching passages above threshold", state="complete")
-
-            if not hits:
-                answer = (
-                    "No passages in your documents matched closely enough. "
-                    "Try rephrasing your question, lowering **Minimum match threshold** in Engine & Model Settings, "
-                    "or adding more documents."
-                )
-                st.markdown(answer)
-                meta_text = f"0 matches · {int(search_sec * 1000)}ms search"
-            else:
-                passages = [st.session_state.chunks[i] for i, _ in hits]
-                sources = [
-                    {"n": n, "doc": c["doc"], "page": c["page"], "score": s, "text": c["text"]}
-                    for n, (c, (_, s)) in enumerate(zip(passages, hits), 1)
-                ]
-                answer = str(st.write_stream(stream_answer(client, cfg, prompt, passages, history)) or "")
-                total_sec = time.perf_counter() - t_total
-                used = cfg.get("_used_model") or cfg["model"]
-                meta_text = f"{used} · {len(sources)} sources · search {int(search_sec * 1000)}ms · total {total_sec:.2f}s"
+            answer, sources, meta_text, source_mode, notice = _run_turn(client, cfg, history, prompt)
+            _render_answer_badge(source_mode)
+            if meta_text:
                 st.markdown(f'<div class="fo-msg-meta">{html.escape(meta_text)}</div>', unsafe_allow_html=True)
-                if cfg["show_sources"]:
-                    render_sources(sources)
+            if cfg["show_sources"]:
+                render_sources(sources)
         except Exception as e:
             answer = explain(e)
             st.error(answer)
             sources = []
+            source_mode = None
 
     st.session_state.messages.append({"role": "user", "content": prompt})
     st.session_state.messages.append(
-        {"role": "assistant", "content": answer, "sources": sources, "meta": meta_text}
+        {
+            "role": "assistant",
+            "content": answer,
+            "sources": sources,
+            "meta": meta_text,
+            "source_mode": source_mode,
+            "notice": notice,
+        }
     )
     st.rerun()
 
