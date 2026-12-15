@@ -4,17 +4,18 @@ Folio is a Streamlit application that answers questions from uploaded PDF, DOCX,
 
 ## Features
 
-- **Document upload and library**: Upload multiple PDF, DOCX, TXT, and Markdown files (with per-session file and size limits), inspect indexed document counts, and manage or remove documents from the library.
+- **Document & link library**: Upload multiple PDF, DOCX, TXT, and Markdown files or paste public `http://` / `https://` web page URLs under **Add a link** (with SSRF protection, 10s timeout, 5 MB limit, and max 3 redirects), inspect indexed counts, and remove any file or link at any time.
 - **Web search with Google Search grounding**: Toggle **Search the web** in the sidebar and choose between:
-  - **Documents first, web as fallback** (default): Searches uploaded documents first and falls back to Google Search if no passage passes the threshold or no documents are uploaded.
-  - **Documents + web**: Combines uploaded document passages with live Google Search results.
-  - **Documents only**: Queries only uploaded documents.
+  - **Documents first, web as fallback** (default): Searches uploaded documents and added links first, falling back to Google Search if no passage passes the threshold or no sources are indexed.
+  - **Documents + web**: Combines uploaded document/link passages with live Google Search results.
+  - **Documents only**: Queries only uploaded documents and added links.
+- **Resilient retries & model fallback**: Retries transient Gemini errors (`503`, `429`, `500`, timeouts) up to 4 times with exponential backoff and jitter, automatically switches to a lighter fallback model (`gemini-3.1-flash-lite`) if the primary model (`gemini-3.5-flash-lite`) keeps failing, shows `"Service is busy, retrying..."` during retries, and does not count failed requests against the session question limit.
 - **Paragraph-aware chunking & hybrid retrieval**: Splits extracted text along paragraph and sentence boundaries and ranks passages using cosine similarity blended with exact keyword matching.
-- **Streaming answers with unified citations**: Streams grounded responses from Gemini with numbered inline citations, an answer-source badge (`Documents`, `Web`, or `Documents + Web`), and labeled `Document` / `Web` source cards.
-- **Follow-up question handling**: Rewrites conversational follow-up questions into standalone search queries for both document retrieval and web searches.
-- **Visitor-ready server-side key & session safeguards**: Reads `GEMINI_API_KEY` only on the server side (no sidebar key input) and enforces per-session question and upload limits with friendly rate-limit messages.
+- **Streaming answers with unified citations**: Streams grounded responses from Gemini with numbered inline citations, an answer-source badge (`Documents`, `Links`, `Web`, or combinations), and labeled `Document` / `Link` / `Web` source cards.
+- **Follow-up question handling**: Rewrites conversational follow-up questions into standalone search queries for documents, links, and web searches.
+- **Visitor-ready server-side key & session safeguards**: Reads `GEMINI_API_KEY` only on the server side (no sidebar key input) and enforces per-session question, file, and link limits with friendly error messages.
 - **Light and dark themes**: Switch cleanly between Light and Dark themes directly from the sidebar.
-- **Markdown & JSON conversation export**: Download the full conversation transcript—including both Document and Web sources—as Markdown or JSON.
+- **Markdown & JSON conversation export**: Download the full conversation transcript—including Document, Link, and Web sources—as Markdown or JSON.
 
 ## Installation
 
@@ -61,12 +62,17 @@ Never commit `.env` or `.streamlit/secrets.toml` to version control.
 
 ## Optional Environment Overrides
 
-- `FOLIO_CHAT_MODEL` (default: `gemini-2.5-flash`)
+- `FOLIO_CHAT_MODEL` (default: `gemini-3.5-flash-lite`)
+- `FOLIO_FALLBACK_MODEL` (default: `gemini-3.1-flash-lite`)
+- `FOLIO_FALLBACK_MODELS` (optional comma-separated list of additional fallback models)
 - `FOLIO_EMBED_MODEL` (default: `gemini-embedding-001`)
 - `FOLIO_MAX_QUESTIONS` (default: `30` per session)
 - `FOLIO_MAX_FILES` (default: `10` per session)
+- `FOLIO_MAX_LINKS` (default: `5` per session)
 - `FOLIO_MAX_UPLOAD_MB` (default: `15` MB per file)
 - `FOLIO_MAX_SESSION_MB` (default: `40` MB total per session)
+- `FOLIO_MAX_LINK_MB` (default: `5` MB per fetched link)
+- `FOLIO_MAX_LINK_CHARS` (default: `120000` extracted characters per link)
 
 ## Run
 

@@ -19,12 +19,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import html
 import io
+import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import random
 import re
+import socket
 import time
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import numpy as np
 import streamlit as st
@@ -33,6 +37,18 @@ try:
     from dotenv import load_dotenv
 except ImportError:
     load_dotenv = None
+try:
+    import requests
+except ImportError:
+    requests = None
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None
+try:
+    import trafilatura
+except ImportError:
+    trafilatura = None
 try:
     from pypdf import PdfReader
 except ImportError:
@@ -48,22 +64,32 @@ except ImportError:
     genai = None
     types = None
 
+logger = logging.getLogger("folio")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
 
 # --------------------------------------------------------------------------
 # Model & Quota Configuration (overridable via environment variables)
 # --------------------------------------------------------------------------
 
-DEFAULT_CHAT_MODEL = os.environ.get("FOLIO_CHAT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+DEFAULT_CHAT_MODEL = os.environ.get("FOLIO_CHAT_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+FALLBACK_CHAT_MODEL = os.environ.get("FOLIO_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
+_EXTRA_FALLBACKS = [
+    m.strip() for m in os.environ.get("FOLIO_FALLBACK_MODELS", "").split(",") if m.strip()
+]
 DEFAULT_EMBED_MODEL = os.environ.get("FOLIO_EMBED_MODEL", "gemini-embedding-001").strip() or "gemini-embedding-001"
 
 ANSWER_MODELS = list(
     dict.fromkeys(
         [
             DEFAULT_CHAT_MODEL,
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash",
+            FALLBACK_CHAT_MODEL,
+            *_EXTRA_FALLBACKS,
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.8-flash",
         ]
     )
 )
@@ -73,7 +99,7 @@ EMBED_MODELS = list(
         [
             DEFAULT_EMBED_MODEL,
             "gemini-embedding-001",
-            "text-embedding-004",
+            "gemini-embedding-2",
         ]
     )
 )
@@ -83,6 +109,12 @@ MAX_QUESTIONS_PER_SESSION = int(os.environ.get("FOLIO_MAX_QUESTIONS", "30"))
 MAX_FILES_PER_SESSION = int(os.environ.get("FOLIO_MAX_FILES", "10"))
 MAX_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_UPLOAD_MB", "15"))
 MAX_SESSION_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_SESSION_MB", "40"))
+MAX_LINKS_PER_SESSION = int(os.environ.get("FOLIO_MAX_LINKS", "5"))
+MAX_LINK_BYTES = int(os.environ.get("FOLIO_MAX_LINK_MB", "5")) * 1024 * 1024
+MAX_LINK_TEXT_CHARS = int(os.environ.get("FOLIO_MAX_LINK_CHARS", "120000"))
+MAX_LINK_REDIRECTS = 3
+LINK_TIMEOUT_SEC = 10
+LINK_USER_AGENT = "FolioRAG/1.0 (+https://github.com/balaji2006001-svg/RAG-WITH-CONTEXT-WINDOW)"
 
 WEB_MODES = [
     "Documents first, web as fallback",
@@ -640,6 +672,12 @@ footer, [data-testid="stDecoration"] { display: none !important; }
   border-color: rgba(125, 254, 125, 0.38);
   background: var(--ok-bg);
 }
+.fo-fallback-note {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin: 0.25rem 0 0.35rem 0;
+  font-style: italic;
+}
 
 /* Chat Input Bar */
 [data-testid="stBottom"],
@@ -756,6 +794,10 @@ footer, [data-testid="stDecoration"] { display: none !important; }
 .src-type-web {
   border-color: var(--soft-warm-border);
   background: var(--soft-warm);
+}
+.src-type-link {
+  border-color: rgba(125, 254, 125, 0.42);
+  background: var(--ok-bg);
 }
 .src-url {
   font-size: 0.76rem;
@@ -1187,10 +1229,10 @@ Folio is a single-file Retrieval-Augmented Generation (RAG) workspace built with
 def init_state() -> None:
     defaults = {
         "theme": "Dark",
-        "docs": {},             # doc_id -> {"name", "pages", "passages", "ext", "seconds"}
-        "chunks": [],           # list of {"doc_id", "doc", "page", "text", "tokens"}
+        "docs": {},             # doc_id -> {"name", "pages", "passages", "ext", "seconds", ...}
+        "chunks": [],           # list of {"doc_id", "doc", "page", "text", "tokens", "source_type", ...}
         "emb": None,            # np.ndarray (n, d), float32 L2-normalised
-        "messages": [],         # {"role", "content", "sources", "meta", "source_mode", "notice"}
+        "messages": [],         # {"role", "content", "sources", "meta", "source_mode", "notice", "fallback_note"}
         "uploader_key": 0,
         "pending_prompt": None,
         "query_emb_cache": {},  # (embed_model, query) -> np.ndarray
@@ -1201,7 +1243,10 @@ def init_state() -> None:
         "search_mode": WEB_MODES[0],
         "question_count": 0,
         "session_files_count": 0,
+        "session_links_count": 0,
         "session_upload_bytes": 0,
+        "link_url_input": "",
+        "clear_link_input": False,
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
@@ -1241,7 +1286,7 @@ def get_server_api_key() -> str:
 
 @st.cache_resource(show_spinner=False)
 def get_client(api_key: str):
-    return genai.Client(api_key=api_key)
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30000))
 
 
 def _model_rank(name: str) -> tuple:
@@ -1268,7 +1313,7 @@ def get_discovered_models(api_key: str, force_refresh: bool = False) -> tuple[li
         client = get_client(api_key)
         gen_models: list[str] = []
         emb_models: list[str] = []
-        for m in client.models.list(config={"page_size": 100}):
+        for m in with_retry(lambda: list(client.models.list(config={"page_size": 100})), tries=2):
             raw_name = getattr(m, "name", "") or ""
             short = raw_name.removeprefix("models/")
             low = short.lower()
@@ -1276,16 +1321,36 @@ def get_discovered_models(api_key: str, force_refresh: bool = False) -> tuple[li
             if ("generatecontent" in actions or not actions) and "gemini" in low:
                 if not any(
                     skip in low
-                    for skip in ("embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "aqa")
+                    for skip in (
+                        "embedding",
+                        "imagen",
+                        "veo",
+                        "tts",
+                        "audio",
+                        "robotics",
+                        "computer-use",
+                        "aqa",
+                        "-image",
+                        "nano-banana",
+                        "deep-research",
+                        "antigravity",
+                    )
                 ):
                     gen_models.append(short)
             if "embedcontent" in actions or "embedding" in low:
                 emb_models.append(short)
 
         gen_models = sorted(dict.fromkeys(gen_models), key=_model_rank)
+        # Keep configured DEFAULT_CHAT_MODEL and FALLBACK_CHAT_MODEL first when available,
+        # and deprioritize legacy 2.5 models that return 404 for newer keys.
+        gen_models = [m for m in gen_models if not m.startswith("gemini-2.5-")] + [
+            m for m in gen_models if m.startswith("gemini-2.5-")
+        ]
+        preferred = [m for m in (DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL) if m in gen_models]
+        gen_models = preferred + [m for m in gen_models if m not in preferred]
         emb_models = sorted(
             dict.fromkeys(emb_models),
-            key=lambda s: (0 if "gemini-embedding-001" in s else 1, s),
+            key=lambda s: (0 if DEFAULT_EMBED_MODEL in s else 1, 0 if "gemini-embedding-001" in s else 1, s),
         )
         if gen_models or emb_models:
             result = (gen_models or list(ANSWER_MODELS), emb_models or list(EMBED_MODELS))
@@ -1374,49 +1439,84 @@ def split_text(text: str, size: int, overlap: int) -> list[str]:
     return chunks
 
 
-def with_retry(fn, tries: int = 4):
+_NON_RETRYABLE_MARKERS = (
+    "400",
+    "401",
+    "403",
+    "404",
+    "INVALID_ARGUMENT",
+    "API_KEY_INVALID",
+    "API key",
+    "PERMISSION_DENIED",
+    "UNAUTHENTICATED",
+    "NOT_FOUND",
+)
+
+_TRANSIENT_MARKERS = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "RESOURCE_EXHAUSTED",
+    "UNAVAILABLE",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
+    "timed out",
+    "timeout",
+    "Connection",
+    "ConnectError",
+    "APIConnectionError",
+    "getaddrinfo",
+    "gaierror",
+    "11001",
+    "RemoteProtocolError",
+    "ReadTimeout",
+    "PoolTimeout",
+    "ConnectTimeout",
+)
+
+
+def _is_non_retryable_error(e: Exception) -> bool:
+    msg = str(e)
+    return any(k in msg for k in _NON_RETRYABLE_MARKERS)
+
+
+def _is_transient_error(e: Exception) -> bool:
+    if _is_non_retryable_error(e):
+        return False
+    msg = str(e)
+    low = msg.lower()
+    return any(k in msg or k.lower() in low for k in _TRANSIENT_MARKERS)
+
+
+def with_retry(fn, tries: int = 4, on_retry=None):
+    """Retry transient Gemini/network errors with exponential backoff (~1s, 2s, 4s, 8s) + jitter."""
     for attempt in range(tries):
         try:
             return fn()
         except Exception as e:
-            msg = str(e)
-            transient = any(
-                k in msg
-                for k in (
-                    "429",
-                    "500",
-                    "502",
-                    "503",
-                    "504",
-                    "RESOURCE_EXHAUSTED",
-                    "UNAVAILABLE",
-                    "DEADLINE_EXCEEDED",
-                    "INTERNAL",
-                    "timed out",
-                    "Connection",
-                    "ConnectError",
-                    "APIConnectionError",
-                    "getaddrinfo",
-                    "gaierror",
-                    "11001",
-                    "RemoteProtocolError",
-                    "ReadTimeout",
-                    "PoolTimeout",
-                )
-            )
-            if attempt == tries - 1 or not transient:
+            if attempt == tries - 1 or not _is_transient_error(e):
                 raise
-            delay = min(10.0, (1.2 * (2 ** attempt)) + random.uniform(0.05, 0.45))
+            delay = min(8.5, (1.0 * (2 ** attempt)) + random.uniform(0.05, 0.35))
+            logger.warning("Transient Gemini error (attempt %d/%d, retrying in %.2fs): %s", attempt + 1, tries, delay, e)
+            if on_retry is not None:
+                try:
+                    on_retry(attempt + 1, tries, delay, e)
+                except Exception:
+                    pass
             time.sleep(delay)
 
 
-def _embed_batch(client, model: str, batch: list[str], task: str) -> list[list[float]]:
+def _embed_batch(client, model: str, batch: list[str], task: str, on_retry=None) -> list[list[float]]:
     res = with_retry(
         lambda: client.models.embed_content(
             model=model,
             contents=batch,
             config=types.EmbedContentConfig(task_type=task),
-        )
+        ),
+        tries=4,
+        on_retry=on_retry,
     )
     return [e.values for e in res.embeddings]
 
@@ -1428,6 +1528,7 @@ def embed_parallel(
     task: str,
     max_workers: int = 6,
     on_batch_done=None,
+    on_retry=None,
 ) -> np.ndarray:
     """Embed texts concurrently in batches of 100 while preserving order."""
     if not texts:
@@ -1435,7 +1536,7 @@ def embed_parallel(
 
     batches = [texts[i : i + 100] for i in range(0, len(texts), 100)]
     if len(batches) == 1:
-        vectors = _embed_batch(client, model, batches[0], task)
+        vectors = _embed_batch(client, model, batches[0], task, on_retry=on_retry)
         if on_batch_done:
             on_batch_done(1, 1)
     else:
@@ -1637,6 +1738,299 @@ def clear_library() -> None:
 
 
 # --------------------------------------------------------------------------
+# SSRF-Safe Link Fetching & Ingestion
+# --------------------------------------------------------------------------
+
+def normalize_url(raw_url: str) -> str:
+    """Normalize an http/https URL and strip URL fragments."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise ValueError("Please enter a URL.")
+    parts = urlsplit(cleaned)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are supported.")
+    if parts.username or parts.password:
+        raise ValueError("URLs with embedded credentials are not allowed.")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError("Invalid URL: missing hostname.")
+    port = parts.port
+    if port is not None and port not in (80, 443):
+        raise ValueError("Only standard ports 80 and 443 are allowed.")
+    netloc = host if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443) else f"{host}:{port}"
+    path = parts.path or "/"
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if _is_forbidden_ip(ip_obj.ipv4_mapped):
+            return True
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in ipaddress.ip_network("100.64.0.0/10"):
+        return True
+    return False
+
+
+def validate_public_url(raw_url: str) -> tuple[str, str]:
+    """Validate URL scheme, port, hostname, and resolved public IP addresses (anti-SSRF)."""
+    normalized = normalize_url(raw_url)
+    parts = urlsplit(normalized)
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("Local or internal hostnames are not allowed.")
+
+    # Direct IP literal check before DNS lookup
+    try:
+        literal_ip = ipaddress.ip_address(host.strip("[]"))
+        if _is_forbidden_ip(literal_ip):
+            raise ValueError("Private, loopback, or link-local IP addresses are not allowed.")
+        return normalized, host
+    except ValueError as ve:
+        if "not allowed" in str(ve):
+            raise
+
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError("Could not resolve the URL hostname.") from e
+
+    if not addr_infos:
+        raise ValueError("Could not resolve the URL hostname.")
+
+    for info in addr_infos:
+        ip_str = info[4][0].split("%")[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if _is_forbidden_ip(ip_obj):
+            raise ValueError("Blocked URL: resolves to a private, loopback, or local IP address.")
+
+    return normalized, host
+
+
+def extract_link_text(body: str, content_type: str) -> tuple[str, str]:
+    """Extract (page_title, clean_text) from HTML or plain-text content."""
+    ct = (content_type or "").lower()
+    if "text/plain" in ct or "text/markdown" in ct:
+        text = re.sub(r"\n{3,}", "\n\n", body).strip()
+        return "", text
+
+    title = ""
+    extracted = ""
+    if trafilatura is not None:
+        try:
+            extracted = (trafilatura.extract(body, include_comments=False, include_tables=True) or "").strip()
+        except Exception:
+            extracted = ""
+
+    if BeautifulSoup is not None:
+        soup = BeautifulSoup(body, "html.parser")
+        if soup.title and soup.title.string:
+            title = re.sub(r"\s+", " ", soup.title.string).strip()
+        if not extracted:
+            for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside", "svg", "form", "iframe"]):
+                tag.decompose()
+            raw_text = soup.get_text("\n")
+            lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw_text.splitlines()]
+            extracted = "\n".join(ln for ln in lines if ln)
+            extracted = re.sub(r"\n{3,}", "\n\n", extracted).strip()
+    elif not extracted:
+        # Minimal regex fallback if neither trafilatura nor BeautifulSoup is installed
+        m = re.search(r"<title[^>]*>(.*?)</title>", body, flags=re.IGNORECASE | re.DOTALL)
+        title = html.unescape(re.sub(r"\s+", " ", m.group(1)).strip()) if m else ""
+        cleaned = re.sub(r"<(script|style|noscript|nav|footer)[^>]*>.*?</\1>", " ", body, flags=re.IGNORECASE | re.DOTALL)
+        cleaned = re.sub(r"<[^>]+>", "\n", cleaned)
+        extracted = re.sub(r"\n{3,}", "\n\n", html.unescape(cleaned)).strip()
+
+    return title[:160], extracted
+
+
+def fetch_link_content(raw_url: str) -> dict:
+    """Safely fetch and extract readable text from a public http/https URL."""
+    if requests is None:
+        raise RuntimeError("Link fetching requires the `requests` package.")
+
+    current_url, domain = validate_public_url(raw_url)
+    headers = {
+        "User-Agent": LINK_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
+    }
+
+    final_resp_url = current_url
+    raw_bytes = b""
+    content_type = ""
+    encoding = "utf-8"
+
+    for hop in range(MAX_LINK_REDIRECTS + 1):
+        current_url, domain = validate_public_url(current_url)
+        try:
+            with requests.get(
+                current_url,
+                headers=headers,
+                timeout=LINK_TIMEOUT_SEC,
+                allow_redirects=False,
+                stream=True,
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise ValueError("Couldn't read text from this page.")
+                    if hop >= MAX_LINK_REDIRECTS:
+                        raise ValueError("Too many redirects while fetching this link.")
+                    current_url = urljoin(current_url, location)
+                    continue
+
+                if resp.status_code >= 400:
+                    raise ValueError("Couldn't read text from this page.")
+
+                content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if content_type and content_type not in ("text/html", "application/xhtml+xml", "text/plain", "text/markdown"):
+                    raise ValueError(f"Unsupported page content type ({content_type}). Only HTML and plain text are supported.")
+
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > MAX_LINK_BYTES:
+                    raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
+
+                chunks_buf: list[bytes] = []
+                total_len = 0
+                for chunk_b in resp.iter_content(chunk_size=65536):
+                    if not chunk_b:
+                        continue
+                    total_len += len(chunk_b)
+                    if total_len > MAX_LINK_BYTES:
+                        raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
+                    chunks_buf.append(chunk_b)
+
+                raw_bytes = b"".join(chunks_buf)
+                encoding = resp.encoding or resp.apparent_encoding or "utf-8"
+                final_resp_url = current_url
+                break
+        except requests.RequestException as e:
+            logger.warning("Failed fetching URL %s: %s", current_url, e)
+            raise ValueError("Couldn't read text from this page.") from e
+
+    body = raw_bytes.decode(encoding, errors="ignore")
+    title, text = extract_link_text(body, content_type)
+    if len(text.strip()) < 40:
+        raise ValueError("Couldn't read text from this page.")
+
+    truncated = False
+    if len(text) > MAX_LINK_TEXT_CHARS:
+        text = text[:MAX_LINK_TEXT_CHARS].rsplit(" ", 1)[0].strip()
+        truncated = True
+
+    return {
+        "url": final_resp_url,
+        "domain": domain,
+        "title": title or domain,
+        "text": text,
+        "truncated": truncated,
+    }
+
+
+def _url_already_indexed(url: str) -> bool:
+    norm = url.rstrip("/")
+    for d in st.session_state.docs.values():
+        existing = (d.get("url") or d.get("name") or "").rstrip("/")
+        if existing and existing.lower() == norm.lower():
+            return True
+    return False
+
+
+def ingest_link(client, raw_url: str, cfg: dict) -> tuple[bool, str]:
+    """Fetch, chunk, embed, and add a web page link into the shared RAG index."""
+    if st.session_state.session_links_count >= MAX_LINKS_PER_SESSION:
+        return False, f"Session link limit reached ({MAX_LINKS_PER_SESSION} links per session)."
+
+    try:
+        validated_url, _ = validate_public_url(raw_url)
+    except ValueError as e:
+        return False, str(e)
+
+    if _url_already_indexed(validated_url):
+        return False, "This URL is already in your library."
+
+    t_start = time.perf_counter()
+    try:
+        page_data = fetch_link_content(validated_url)
+    except ValueError as e:
+        return False, str(e)
+    except Exception as e:
+        logger.exception("Unexpected error fetching URL %s: %s", validated_url, e)
+        return False, "Couldn't read text from this page."
+
+    final_url = page_data["url"]
+    if _url_already_indexed(final_url):
+        return False, "This URL is already in your library."
+
+    doc_id = "link_" + hashlib.sha1(final_url.encode("utf-8")).hexdigest()[:10]
+    text_chunks = split_text(page_data["text"], cfg["chunk"], cfg["overlap"])
+    if not text_chunks:
+        return False, "Couldn't read text from this page."
+
+    passages = [
+        {
+            "doc_id": doc_id,
+            "doc": final_url,
+            "title": page_data["title"],
+            "source_type": "link",
+            "page": None,
+            "text": tc,
+            "tokens": tokenize(tc),
+        }
+        for tc in text_chunks
+    ]
+
+    try:
+        vecs = embed_parallel(
+            client,
+            cfg["embed_model"],
+            [p["text"] for p in passages],
+            "RETRIEVAL_DOCUMENT",
+            max_workers=cfg["workers"],
+        )
+    except Exception as e:
+        logger.exception("Failed embedding link %s: %s", final_url, e)
+        return False, explain(e)
+
+    emb = st.session_state.emb
+    if emb is not None and emb.shape[1] != vecs.shape[1]:
+        return False, "Embedding dimension changed. Remove existing sources before switching embedding models."
+
+    st.session_state.emb = vecs if emb is None else np.vstack([emb, vecs])
+    st.session_state.chunks.extend(passages)
+    total_sec = time.perf_counter() - t_start
+    st.session_state.session_links_count += 1
+    st.session_state.docs[doc_id] = {
+        "name": final_url,
+        "title": page_data["title"],
+        "domain": page_data["domain"],
+        "url": final_url,
+        "ext": "LINK",
+        "source_type": "link",
+        "pages": 1,
+        "passages": len(passages),
+        "seconds": round(total_sec, 2),
+        "truncated": page_data["truncated"],
+    }
+    msg = f"Indexed {len(passages)} passages from {page_data['domain']} in {total_sec:.2f}s."
+    if page_data["truncated"]:
+        msg += f" Note: page text was truncated at {MAX_LINK_TEXT_CHARS:,} characters."
+    return True, msg
+
+
+# --------------------------------------------------------------------------
 # Fast Parallel Retrieval & Streaming Generation
 # --------------------------------------------------------------------------
 
@@ -1667,22 +2061,45 @@ def _is_rate_or_auth_error(e: Exception) -> bool:
     low = m.lower()
     return any(
         k in m or k in low
-        for k in ("API key", "API_KEY_INVALID", "401", "403", "429", "RESOURCE_EXHAUSTED", "quota", "rate limit")
+        for k in (
+            "API key",
+            "API_KEY_INVALID",
+            "401",
+            "403",
+            "429",
+            "503",
+            "RESOURCE_EXHAUSTED",
+            "UNAVAILABLE",
+            "quota",
+            "rate limit",
+        )
     )
 
 
 def explain(e: Exception) -> str:
     m = str(e)
     low = m.lower()
-    if any(k in m for k in ("API key", "API_KEY_INVALID", "401", "403")):
+    if any(k in m for k in ("API key", "API_KEY_INVALID", "401", "403", "PERMISSION_DENIED", "UNAUTHENTICATED")):
         return "API authentication failed. Please contact the app owner to check the server-side GEMINI_API_KEY configuration."
-    if "429" in m or "RESOURCE_EXHAUSTED" in m or "quota" in low or "rate limit" in low:
-        return "The service is busy, please try again in a minute."
+    if "400" in m or "INVALID_ARGUMENT" in m:
+        return "The request was rejected by the AI service. Please rephrase your question and try again."
+    if _is_transient_error(e) or "429" in m or "503" in m or "RESOURCE_EXHAUSTED" in m or "UNAVAILABLE" in m or "quota" in low or "rate limit" in low:
+        return "Google's AI service is busy right now. Please try again in a minute."
     if "404" in m or "NOT_FOUND" in m:
-        return f"The selected model was not found ({m[:180]}). Choose an available model under Engine & Model Settings."
-    if any(k in m for k in ("getaddrinfo", "gaierror", "11001", "ConnectError", "APIConnectionError")):
-        return "Cannot reach Gemini API servers (DNS/network error). Check your internet, proxy, or VPN and retry."
-    return f"Request failed: {m[:320]}"
+        return "The selected model was not found. Choose an available model under Engine & Model Settings."
+    return "Something went wrong while generating an answer. Please try again."
+
+
+def _model_candidates(primary: str, avail: list[str] | None = None) -> list[str]:
+    """Build ordered fallback chain: primary -> lighter fallback -> remaining available models."""
+    pool = avail or ANSWER_MODELS
+    ordered = [primary, FALLBACK_CHAT_MODEL, *_EXTRA_FALLBACKS]
+    # Prefer lighter flash-lite / flash variants next
+    lighter = [m for m in pool if "lite" in m.lower() or "flash" in m.lower()]
+    ordered.extend(lighter)
+    ordered.extend(pool)
+    ordered.extend(ANSWER_MODELS)
+    return list(dict.fromkeys(m for m in ordered if m))
 
 
 def _build_gen_config(
@@ -1701,43 +2118,56 @@ def _build_gen_config(
     if tools:
         kwargs["tools"] = tools
 
-    # Tune thinking budget for ultra-fast TTFB when Instant mode is active on Flash models
+    # Tune thinking budget only for Gemini 2.5 models that support thinking_budget
     m_low = model.lower()
-    if speed_mode == "Instant" and "flash" in m_low:
-        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-    elif speed_mode == "Deep" and "2.5" in m_low:
-        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=2048)
+    if "2.5" in m_low:
+        if speed_mode == "Instant" and "flash" in m_low:
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        elif speed_mode == "Deep":
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=2048)
 
     return types.GenerateContentConfig(**kwargs)
 
 
-def _condense_query(client, model: str, history: list[dict], question: str, fallback_models: list[str] | None = None) -> str:
+def _condense_query(
+    client,
+    model: str,
+    history: list[dict],
+    question: str,
+    fallback_models: list[str] | None = None,
+    on_retry=None,
+) -> str:
     convo = "\n".join(f"{m['role']}: {m['content'][:450]}" for m in history[-4:])
     prompt = (
         "Rewrite the final question into a concise standalone search query using the conversation context. "
         "Return ONLY the search query.\n\n"
         f"Conversation:\n{convo}\n\nQuestion: {question}\n\nStandalone query:"
     )
-    candidates = [model] + [m for m in (fallback_models or []) if m != model]
+    candidates = _model_candidates(model, fallback_models)
     for cand in candidates[:3]:
         try:
             cfg = _build_gen_config(cand, 0.0, "Instant", max_tokens=64)
-            res = with_retry(lambda m=cand, c=cfg: client.models.generate_content(model=m, contents=prompt, config=c), tries=2)
+            res = with_retry(
+                lambda m=cand, c=cfg: client.models.generate_content(model=m, contents=prompt, config=c),
+                tries=4,
+                on_retry=on_retry,
+            )
             rewritten = (res.text or "").strip().strip('"').strip("'")
             if rewritten:
                 return rewritten
         except Exception as e:
-            if "404" in str(e) or "NOT_FOUND" in str(e):
-                continue
-            return question
+            if _is_non_retryable_error(e) and "404" not in str(e) and "NOT_FOUND" not in str(e):
+                raise
+            logger.warning("Query condensation fallback from %s: %s", cand, e)
+            continue
     return question
 
 
-def _get_query_embedding(client, embed_model: str, query: str, cache: dict) -> np.ndarray:
+def _get_query_embedding(client, embed_model: str, query: str, cache: dict, on_retry=None) -> np.ndarray:
     key = (embed_model, query)
     if key in cache:
         return cache[key]
-    vec = embed_parallel(client, embed_model, [query], "RETRIEVAL_QUERY", max_workers=1)[0]
+    vec = embed_parallel(client, embed_model, [query], "RETRIEVAL_QUERY", max_workers=1, on_retry=on_retry)[0]
     if len(cache) > 128:
         cache.clear()
     cache[key] = vec
@@ -1750,6 +2180,7 @@ def retrieve_parallel(
     history: list[dict],
     prompt: str,
     search_docs: bool = True,
+    on_retry=None,
 ) -> tuple[list[tuple[int, float]], str, float]:
     """Run query rewrite + embedding concurrently, then hybrid semantic + lexical search."""
     t0 = time.perf_counter()
@@ -1762,7 +2193,7 @@ def retrieve_parallel(
     if not has_index:
         if use_condense:
             avail_gen = cfg.get("avail_models") or []
-            search_query = _condense_query(client, cfg["model"], history, prompt, avail_gen)
+            search_query = _condense_query(client, cfg["model"], history, prompt, avail_gen, on_retry=on_retry)
         else:
             search_query = prompt
         return [], search_query, time.perf_counter() - t0
@@ -1771,18 +2202,18 @@ def retrieve_parallel(
         # Execute raw-query embedding and follow-up condensation simultaneously
         avail_gen = cfg.get("avail_models") or []
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_raw = pool.submit(_get_query_embedding, client, cfg["embed_model"], prompt, cache)
-            fut_cond = pool.submit(_condense_query, client, cfg["model"], history, prompt, avail_gen)
+            fut_raw = pool.submit(_get_query_embedding, client, cfg["embed_model"], prompt, cache, None)
+            fut_cond = pool.submit(_condense_query, client, cfg["model"], history, prompt, avail_gen, None)
             raw_vec = fut_raw.result()
             search_query = fut_cond.result()
 
         if search_query.lower() != prompt.lower():
-            q_vec = _get_query_embedding(client, cfg["embed_model"], search_query, cache)
+            q_vec = _get_query_embedding(client, cfg["embed_model"], search_query, cache, on_retry=on_retry)
         else:
             q_vec = raw_vec
     else:
         search_query = prompt
-        q_vec = _get_query_embedding(client, cfg["embed_model"], prompt, cache)
+        q_vec = _get_query_embedding(client, cfg["embed_model"], prompt, cache, on_retry=on_retry)
 
     # Pure semantic cosine similarity (vectorized C/BLAS speed)
     cos_sims = emb @ q_vec
@@ -1982,8 +2413,10 @@ def _open_stream(
         msg = str(e)
         if "404" in msg or "NOT_FOUND" in msg:
             raise
-        # Retry without thinking_config if model rejects it, preserving tools
-        if "thinking" in msg.lower():
+        # Retry without thinking_config if the model rejects it (e.g., 400 INVALID_ARGUMENT)
+        if getattr(gen_cfg, "thinking_config", None) is not None and (
+            "thinking" in msg.lower() or "400" in msg or "INVALID_ARGUMENT" in msg
+        ):
             fallback_cfg = types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 temperature=cfg["temperature"],
@@ -1995,6 +2428,13 @@ def _open_stream(
         raise
 
 
+def _format_passage_label(c: dict) -> str:
+    if c.get("source_type") == "link":
+        title = c.get("title")
+        return f"Link: {title} ({c['doc']})" if title and title != c["doc"] else f"Link: {c['doc']}"
+    return f"{c['doc']}{', page ' + str(c['page']) if c.get('page') else ''}"
+
+
 def stream_answer(
     client,
     cfg: dict,
@@ -2004,6 +2444,8 @@ def stream_answer(
     mode_type: str = "docs",
     search_query: str | None = None,
     grounding_state: dict | None = None,
+    on_retry=None,
+    on_stream_ready=None,
 ):
     convo = "\n".join(f"{m['role']}: {m['content'][:700]}" for m in history[-6:]) or "(none)"
     use_web = mode_type in ("web", "combined")
@@ -2019,7 +2461,7 @@ def stream_answer(
     elif mode_type == "combined":
         sys_inst = SYSTEM_PROMPT_COMBINED
         ctx = "\n\n".join(
-            f"[{n}] ({c['doc']}{', page ' + str(c['page']) if c['page'] else ''})\n{c['text']}"
+            f"[{n}] ({_format_passage_label(c)})\n{c['text']}"
             for n, c in enumerate(passages, 1)
         )
         q_block = (
@@ -2031,42 +2473,51 @@ def stream_answer(
     else:
         sys_inst = SYSTEM_PROMPT
         ctx = "\n\n".join(
-            f"[{n}] ({c['doc']}{', page ' + str(c['page']) if c['page'] else ''})\n{c['text']}"
+            f"[{n}] ({_format_passage_label(c)})\n{c['text']}"
             for n, c in enumerate(passages, 1)
         )
         contents = f"Context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
 
-    avail = cfg.get("avail_models") or ANSWER_MODELS
-    candidates = [cfg["model"]] + [m for m in avail if m != cfg["model"]]
+    candidates = _model_candidates(cfg["model"], cfg.get("avail_models"))
     last_err = None
     first_part, stream_iter, used_model = None, None, cfg["model"]
 
-    for cand in candidates[:5]:
+    for cand in candidates[:3]:
         try:
-            first_part, stream_iter = _open_stream(
-                client,
-                cand,
-                contents,
-                cfg,
-                system_instruction=sys_inst,
-                use_web=use_web,
+            first_part, stream_iter = with_retry(
+                lambda m=cand: _open_stream(
+                    client,
+                    m,
+                    contents,
+                    cfg,
+                    system_instruction=sys_inst,
+                    use_web=use_web,
+                ),
+                tries=4,
+                on_retry=on_retry,
             )
             used_model = cand
             break
         except Exception as e:
             last_err = e
             msg = str(e)
-            if "404" in msg or "NOT_FOUND" in msg:
-                continue
-            raise
+            if _is_non_retryable_error(e) and "404" not in msg and "NOT_FOUND" not in msg:
+                raise
+            logger.warning("Model %s failed (%s); trying next fallback model if available.", cand, e)
+            continue
 
     if stream_iter is None:
         raise last_err or RuntimeError("No available Gemini generation model responded.")
 
+    if on_stream_ready is not None:
+        try:
+            on_stream_ready()
+        except Exception:
+            pass
+
     cfg["_used_model"] = used_model
+    cfg["_fallback_used"] = used_model if used_model != cfg["model"] else None
     yielded = False
-    if used_model != cfg["model"]:
-        yield f"*Using `{used_model}` (`{cfg['model']}` was unavailable)*\n\n"
     if first_part is not None:
         _collect_grounding(first_part, grounding_state)
         txt = getattr(first_part, "text", None)
@@ -2087,13 +2538,25 @@ def stream_answer(
 # UI Components
 # --------------------------------------------------------------------------
 
+def _compute_source_mode(sources: list[dict], ran_web: bool = False) -> str:
+    has_doc = any(s.get("type", "document") == "document" for s in sources)
+    has_link = any(s.get("type") == "link" for s in sources)
+    has_web = any(s.get("type") == "web" for s in sources) or (ran_web and not has_doc and not has_link)
+    parts = [
+        label
+        for cond, label in ((has_doc, "Documents"), (has_link, "Links"), (has_web, "Web"))
+        if cond
+    ]
+    return " + ".join(parts) if parts else "Documents"
+
+
 def _render_answer_badge(source_mode: str | None) -> None:
     if not source_mode:
         return
     cls = "fo-answer-badge"
     if source_mode == "Web":
         cls += " fo-answer-badge-web"
-    elif source_mode == "Documents + Web":
+    elif "+" in source_mode or source_mode == "Links":
         cls += " fo-answer-badge-mix"
     st.markdown(
         f'<div class="{cls}">Answered from: {html.escape(source_mode)}</div>',
@@ -2130,6 +2593,31 @@ def render_sources(sources: list[dict]) -> None:
                     f'</div>',
                     unsafe_allow_html=True,
                 )
+            elif src_type == "link":
+                pct = int(round(max(0.0, min(1.0, s.get("score", 0.0))) * 100))
+                raw_url = (s.get("url") or s.get("doc") or "").strip()
+                safe_url = html.escape(raw_url, quote=True)
+                title = html.escape(s.get("title") or raw_url or "Link")
+                name_html = (
+                    f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">{title}</a>'
+                    if safe_url
+                    else title
+                )
+                url_html = f'<div class="src-url">{safe_url}</div>' if safe_url else ""
+                body = html.escape(s["text"][:850].replace("\n", " "))
+                more = "..." if len(s["text"]) > 850 else ""
+                st.markdown(
+                    f'<div class="src-card">'
+                    f'<div class="src-top"><span class="src-id">{s["n"]}</span>'
+                    f'<span class="src-type src-type-link">Link</span>'
+                    f'<span class="src-name">{name_html}</span>'
+                    f'<span class="src-score">{pct}% match</span></div>'
+                    f'{url_html}'
+                    f'<div class="src-bar"><div style="width:{pct}%"></div></div>'
+                    f'<div class="src-text">{body}{more}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
             else:
                 pct = int(round(max(0.0, min(1.0, s.get("score", 0.0))) * 100))
                 loc = html.escape(s["doc"]) + (f" · Page {s['page']}" if s.get("page") else "")
@@ -2155,17 +2643,28 @@ def transcript_markdown() -> str:
         lines.append(f"### {who}")
         if m["role"] == "assistant" and m.get("source_mode"):
             lines.append(f"*Answered from: {m['source_mode']}*")
+        if m["role"] == "assistant" and m.get("fallback_note"):
+            lines.append(f"*{m['fallback_note']}*")
         lines += ["", m["content"], ""]
         if m.get("sources"):
             lines.append("**Sources:**")
             for s in m["sources"]:
-                if s.get("type") == "web":
+                stype = s.get("type", "document")
+                if stype == "web":
                     title = s.get("title") or s.get("url") or "Web result"
                     url = s.get("url") or ""
                     if url:
                         lines.append(f"- [{s['n']}] [Web] [{title}]({url}) — {url}")
                     else:
                         lines.append(f"- [{s['n']}] [Web] {title}")
+                elif stype == "link":
+                    title = s.get("title") or s.get("url") or s.get("doc") or "Link"
+                    url = s.get("url") or s.get("doc") or ""
+                    pct = int(round(s.get("score", 0.0) * 100))
+                    if url:
+                        lines.append(f"- [{s['n']}] [Link] [{title}]({url}) — {url} ({pct}%)")
+                    else:
+                        lines.append(f"- [{s['n']}] [Link] {title} ({pct}%)")
                 else:
                     loc = s["doc"] + (f", page {s['page']}" if s.get("page") else "")
                     lines.append(f"- [{s['n']}] [Document] {loc} ({int(round(s.get('score', 0.0) * 100))}%)")
@@ -2284,6 +2783,40 @@ def sidebar(api_key: str) -> dict:
             if ingest_items(get_client(api_key), items, cfg):
                 st.rerun()
 
+        # Add a link section
+        st.markdown('<div class="fo-side-title">Add a link</div>', unsafe_allow_html=True)
+        if st.session_state.clear_link_input:
+            st.session_state.link_url_input = ""
+            st.session_state.clear_link_input = False
+        link_url = st.text_input(
+            "Page URL",
+            placeholder="https://example.com/article",
+            key="link_url_input",
+            label_visibility="collapsed",
+        )
+        st.caption(
+            f"Limits: max {MAX_LINKS_PER_SESSION} links/session · {MAX_LINK_BYTES // (1024 * 1024)} MB/page"
+        )
+        if st.button(
+            "Add link",
+            icon=":material/add_link:",
+            disabled=not link_url.strip(),
+            key="btn_add_link",
+        ):
+            with st.spinner("Fetching and indexing link..."):
+                ok, msg = ingest_link(get_client(api_key), link_url, cfg)
+            st.session_state.link_feedback = ("ok" if ok else "err", msg)
+            if ok:
+                st.session_state.clear_link_input = True
+                st.rerun()
+        feedback = st.session_state.pop("link_feedback", None)
+        if feedback:
+            kind, msg = feedback
+            if kind == "ok":
+                st.success(msg)
+            else:
+                st.warning(msg)
+
         if len(st.session_state.docs) > 1:
             doc_names = ["All documents"] + [d["name"] for d in st.session_state.docs.values()]
             if st.session_state.scope_doc not in doc_names:
@@ -2297,17 +2830,31 @@ def sidebar(api_key: str) -> dict:
             st.session_state.scope_doc = cfg["scope_doc"]
 
         for doc_id, d in list(st.session_state.docs.items()):
-            pages = f"{d['pages']}p · " if d["pages"] > 1 else ""
             col_info, col_rm = st.columns([5, 1.3], gap="small")
             with col_info:
-                st.markdown(
-                    f'<div class="fo-doc">'
-                    f'<div class="fo-doc-row"><span class="fo-ext">{html.escape(d["ext"])}</span>'
-                    f'<b>{html.escape(d["name"])}</b></div>'
-                    f'<div class="fo-doc-meta">{pages}{d["passages"]} passages · {d["seconds"]}s</div>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
+                if d.get("source_type") == "link":
+                    label = html.escape(d.get("title") or d.get("domain") or d["name"])
+                    domain = html.escape(d.get("domain") or "")
+                    trunc = " · truncated" if d.get("truncated") else ""
+                    safe_url = html.escape(d.get("url") or d["name"], quote=True)
+                    st.markdown(
+                        f'<div class="fo-doc">'
+                        f'<div class="fo-doc-row"><span class="fo-ext">LINK</span>'
+                        f'<b><a href="{safe_url}" target="_blank" rel="noopener noreferrer">{label}</a></b></div>'
+                        f'<div class="fo-doc-meta">{domain} · {d["passages"]} passages · {d["seconds"]}s{trunc}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    pages = f"{d['pages']}p · " if d["pages"] > 1 else ""
+                    st.markdown(
+                        f'<div class="fo-doc">'
+                        f'<div class="fo-doc-row"><span class="fo-ext">{html.escape(d["ext"])}</span>'
+                        f'<b>{html.escape(d["name"])}</b></div>'
+                        f'<div class="fo-doc-meta">{pages}{d["passages"]} passages · {d["seconds"]}s</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
             with col_rm:
                 st.button(
                     "",
@@ -2327,7 +2874,8 @@ def sidebar(api_key: str) -> dict:
         st.markdown('<div class="fo-side-title">Conversation</div>', unsafe_allow_html=True)
         st.caption(
             f"Session usage: {st.session_state.question_count}/{MAX_QUESTIONS_PER_SESSION} questions · "
-            f"{st.session_state.session_files_count}/{MAX_FILES_PER_SESSION} files"
+            f"{st.session_state.session_files_count}/{MAX_FILES_PER_SESSION} files · "
+            f"{st.session_state.session_links_count}/{MAX_LINKS_PER_SESSION} links"
         )
         if st.session_state.messages:
             st.download_button(
@@ -2377,7 +2925,7 @@ def header(cfg: dict) -> None:
         f'<div class="fo-badge-live"><span class="fo-dot"></span>{html.escape(cfg["speed_mode"])} · {cfg["workers"]} Threads</div>'
         '</div>'
         '<div class="fo-stats">'
-        f'<div class="fo-stat"><b>{docs}</b><span>Documents</span></div>'
+        f'<div class="fo-stat"><b>{docs}</b><span>Documents &amp; Links</span></div>'
         f'<div class="fo-stat"><b>{passages}</b><span>Indexed passages</span></div>'
         f'<div class="fo-stat"><b>{html.escape(cfg["model"] or "unset")}</b><span>Answer model</span></div>'
         f'<div class="fo-stat"><b>{html.escape(scope_label)}</b><span>Search scope</span></div>'
@@ -2391,11 +2939,11 @@ def empty_state(cfg: dict) -> None:
     web_enabled = cfg["search_mode"] != "Documents only"
     heading = "Ask anything or add documents" if web_enabled else "Add documents to start querying"
     intro = (
-        "Ask a question below right away using live web search, or drop PDF, DOCX, TXT, or Markdown files "
-        "below or in the sidebar for grounded document Q&amp;A."
+        "Ask a question below right away using live web search, drop PDF, DOCX, TXT, or Markdown files "
+        "below or in the sidebar, or paste a web page URL under <b>Add a link</b>."
         if web_enabled
-        else "Drop PDF, DOCX, TXT, or Markdown files below or in the sidebar. Folio extracts and embeds "
-        "your passages concurrently across worker threads for instant search."
+        else "Drop PDF, DOCX, TXT, or Markdown files below or in the sidebar, or paste a web page URL under "
+        "<b>Add a link</b>. Folio extracts and embeds your passages concurrently for instant search."
     )
     st.markdown(
         '<div class="fo-empty">'
@@ -2488,94 +3036,88 @@ def _render_missing_key_notice() -> None:
     )
 
 
-def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str, list[dict], str, str | None, str | None]:
+def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str, list[dict], str, str | None, str | None, str | None]:
     """Execute retrieval and/or web search for one user question."""
     t_total = time.perf_counter()
     effective_mode = cfg["search_mode"]
     has_docs = bool(st.session_state.docs)
     search_docs = has_docs and effective_mode in ("Documents first, web as fallback", "Documents + web", "Documents only")
 
-    status_label = "Searching documents..." if search_docs else "Preparing search query..."
-    with st.status(status_label, expanded=False) as status:
-        hits, search_query, search_sec = retrieve_parallel(client, cfg, history, prompt, search_docs=search_docs)
-        if search_docs:
-            if hits:
-                status.update(label=f"Matched {len(hits)} passages in {int(search_sec * 1000)}ms", state="complete")
-            else:
-                lbl = "No document matches; switching to web search" if effective_mode != "Documents only" else "No matching passages above threshold"
-                status.update(label=lbl, state="complete")
-        else:
-            status.update(label="Searching the web with Google Search...", state="complete")
+    retry_slot = st.empty()
 
-    doc_passages = [st.session_state.chunks[i] for i, _ in hits]
-    doc_sources = [
-        {"n": n, "type": "document", "doc": c["doc"], "page": c["page"], "score": s, "text": c["text"]}
-        for n, (c, (_, s)) in enumerate(zip(doc_passages, hits), 1)
-    ]
+    def _on_retry(attempt: int, tries: int, delay: float, exc: Exception) -> None:
+        retry_slot.caption(f"Service is busy, retrying... (attempt {attempt + 1}/{tries})")
 
-    grounding_state: dict = {}
-    sources: list[dict] = []
-    source_mode: str | None = None
-    notice: str | None = None
-    answer = ""
+    def _clear_retry() -> None:
+        retry_slot.empty()
 
-    if effective_mode == "Documents only":
-        if not doc_passages:
-            answer = (
-                "No passages in your documents matched closely enough. "
-                "Try rephrasing your question, lowering **Minimum match threshold** in Engine & Model Settings, "
-                "or enabling **Search the web**."
+    try:
+        status_label = "Searching documents & links..." if search_docs else "Preparing search query..."
+        with st.status(status_label, expanded=False) as status:
+            hits, search_query, search_sec = retrieve_parallel(
+                client,
+                cfg,
+                history,
+                prompt,
+                search_docs=search_docs,
+                on_retry=_on_retry,
             )
-            st.markdown(answer)
-            source_mode = "Documents"
-            meta_text = f"0 matches · {int(search_sec * 1000)}ms search"
-            return answer, [], meta_text, source_mode, None
-        answer = str(st.write_stream(stream_answer(client, cfg, prompt, doc_passages, history, mode_type="docs")) or "")
-        sources = doc_sources
-        source_mode = "Documents"
+            _clear_retry()
+            if search_docs:
+                if hits:
+                    status.update(label=f"Matched {len(hits)} passages in {int(search_sec * 1000)}ms", state="complete")
+                else:
+                    lbl = "No document/link matches; switching to web search" if effective_mode != "Documents only" else "No matching passages above threshold"
+                    status.update(label=lbl, state="complete")
+            else:
+                status.update(label="Searching the web with Google Search...", state="complete")
 
-    elif effective_mode == "Documents first, web as fallback":
-        if doc_passages:
-            answer = str(st.write_stream(stream_answer(client, cfg, prompt, doc_passages, history, mode_type="docs")) or "")
-            sources = doc_sources
-            source_mode = "Documents"
-        else:
-            try:
-                answer = str(
-                    st.write_stream(
-                        stream_answer(
-                            client,
-                            cfg,
-                            prompt,
-                            [],
-                            history,
-                            mode_type="web",
-                            search_query=search_query,
-                            grounding_state=grounding_state,
-                        )
-                    )
-                    or ""
+        doc_passages = [st.session_state.chunks[i] for i, _ in hits]
+        doc_sources: list[dict] = []
+        for n, (c, (_, s)) in enumerate(zip(doc_passages, hits), 1):
+            if c.get("source_type") == "link":
+                doc_sources.append(
+                    {
+                        "n": n,
+                        "type": "link",
+                        "doc": c["doc"],
+                        "title": c.get("title") or c["doc"],
+                        "url": c["doc"],
+                        "score": s,
+                        "text": c["text"],
+                    }
                 )
-                web_sources, chunk_to_num = extract_web_sources(grounding_state, start_n=1)
-                answer = inject_web_citations(answer, grounding_state, chunk_to_num)
-                sources = web_sources
-                source_mode = "Web"
-            except Exception as web_err:
-                if _is_rate_or_auth_error(web_err):
-                    raise
-                notice = "Web search is unavailable right now; fell back to documents-only mode."
-                st.info(notice)
+            else:
+                doc_sources.append(
+                    {
+                        "n": n,
+                        "type": "document",
+                        "doc": c["doc"],
+                        "page": c.get("page"),
+                        "score": s,
+                        "text": c["text"],
+                    }
+                )
+
+        grounding_state: dict = {}
+        sources: list[dict] = []
+        source_mode: str | None = None
+        notice: str | None = None
+        answer = ""
+        ran_web = False
+        cfg["_fallback_used"] = None
+
+        if effective_mode == "Documents only":
+            if not doc_passages:
                 answer = (
-                    "Web search is currently unavailable, and no uploaded document passages matched your question. "
-                    "Please try again shortly or upload relevant documents."
+                    "No passages in your documents or links matched closely enough. "
+                    "Try rephrasing your question, lowering **Minimum match threshold** in Engine & Model Settings, "
+                    "or enabling **Search the web**."
                 )
                 st.markdown(answer)
-                sources = []
                 source_mode = "Documents"
-
-    else:  # "Documents + web"
-        mode_type = "combined" if doc_passages else "web"
-        try:
+                meta_text = f"0 matches · {int(search_sec * 1000)}ms search"
+                return answer, [], meta_text, source_mode, None, None
             answer = str(
                 st.write_stream(
                     stream_answer(
@@ -2584,46 +3126,140 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                         prompt,
                         doc_passages,
                         history,
-                        mode_type=mode_type,
-                        search_query=search_query,
-                        grounding_state=grounding_state,
+                        mode_type="docs",
+                        on_retry=_on_retry,
+                        on_stream_ready=_clear_retry,
                     )
                 )
                 or ""
             )
-            web_sources, chunk_to_num = extract_web_sources(grounding_state, start_n=len(doc_sources) + 1)
-            answer = inject_web_citations(answer, grounding_state, chunk_to_num)
-            sources = doc_sources + web_sources
-            if doc_sources and web_sources:
-                source_mode = "Documents + Web"
-            elif web_sources or not doc_sources:
-                source_mode = "Web"
-            else:
-                source_mode = "Documents"
-        except Exception as web_err:
-            if _is_rate_or_auth_error(web_err):
-                raise
-            notice = (
-                "Web search is unavailable right now; answering from uploaded documents only."
-                if doc_passages
-                else "Web search is unavailable right now; fell back to documents-only mode."
-            )
-            st.info(notice)
+            sources = doc_sources
+            source_mode = _compute_source_mode(sources, ran_web=False)
+
+        elif effective_mode == "Documents first, web as fallback":
             if doc_passages:
                 answer = str(
-                    st.write_stream(stream_answer(client, cfg, prompt, doc_passages, history, mode_type="docs")) or ""
+                    st.write_stream(
+                        stream_answer(
+                            client,
+                            cfg,
+                            prompt,
+                            doc_passages,
+                            history,
+                            mode_type="docs",
+                            on_retry=_on_retry,
+                            on_stream_ready=_clear_retry,
+                        )
+                    )
+                    or ""
                 )
                 sources = doc_sources
+                source_mode = _compute_source_mode(sources, ran_web=False)
             else:
-                answer = "Web search is currently unavailable, and no documents are uploaded."
-                st.markdown(answer)
-                sources = []
-            source_mode = "Documents"
+                try:
+                    ran_web = True
+                    answer = str(
+                        st.write_stream(
+                            stream_answer(
+                                client,
+                                cfg,
+                                prompt,
+                                [],
+                                history,
+                                mode_type="web",
+                                search_query=search_query,
+                                grounding_state=grounding_state,
+                                on_retry=_on_retry,
+                                on_stream_ready=_clear_retry,
+                            )
+                        )
+                        or ""
+                    )
+                    web_sources, chunk_to_num = extract_web_sources(grounding_state, start_n=1)
+                    answer = inject_web_citations(answer, grounding_state, chunk_to_num)
+                    sources = web_sources
+                    source_mode = _compute_source_mode(sources, ran_web=True)
+                except Exception as web_err:
+                    if _is_rate_or_auth_error(web_err) or _is_transient_error(web_err):
+                        raise
+                    logger.warning("Web search fallback failed: %s", web_err)
+                    notice = "Web search is unavailable right now; fell back to documents-only mode."
+                    st.info(notice)
+                    answer = (
+                        "Web search is currently unavailable, and no uploaded documents or links matched your question. "
+                        "Please try again shortly or add relevant sources."
+                    )
+                    st.markdown(answer)
+                    sources = []
+                    source_mode = "Documents"
 
-    total_sec = time.perf_counter() - t_total
-    used = cfg.get("_used_model") or cfg["model"]
-    meta_text = f"{used} · {len(sources)} sources · search {int(search_sec * 1000)}ms · total {total_sec:.2f}s"
-    return answer, sources, meta_text, source_mode, notice
+        else:  # "Documents + web"
+            mode_type = "combined" if doc_passages else "web"
+            try:
+                ran_web = True
+                answer = str(
+                    st.write_stream(
+                        stream_answer(
+                            client,
+                            cfg,
+                            prompt,
+                            doc_passages,
+                            history,
+                            mode_type=mode_type,
+                            search_query=search_query,
+                            grounding_state=grounding_state,
+                            on_retry=_on_retry,
+                            on_stream_ready=_clear_retry,
+                        )
+                    )
+                    or ""
+                )
+                web_sources, chunk_to_num = extract_web_sources(grounding_state, start_n=len(doc_sources) + 1)
+                answer = inject_web_citations(answer, grounding_state, chunk_to_num)
+                sources = doc_sources + web_sources
+                source_mode = _compute_source_mode(sources, ran_web=not doc_sources)
+            except Exception as web_err:
+                if _is_rate_or_auth_error(web_err) or _is_transient_error(web_err):
+                    raise
+                logger.warning("Combined web search failed: %s", web_err)
+                notice = (
+                    "Web search is unavailable right now; answering from uploaded documents & links only."
+                    if doc_passages
+                    else "Web search is unavailable right now; fell back to documents-only mode."
+                )
+                st.info(notice)
+                if doc_passages:
+                    answer = str(
+                        st.write_stream(
+                            stream_answer(
+                                client,
+                                cfg,
+                                prompt,
+                                doc_passages,
+                                history,
+                                mode_type="docs",
+                                on_retry=_on_retry,
+                                on_stream_ready=_clear_retry,
+                            )
+                        )
+                        or ""
+                    )
+                    sources = doc_sources
+                    source_mode = _compute_source_mode(sources, ran_web=False)
+                else:
+                    answer = "Web search is currently unavailable, and no documents or links are indexed."
+                    st.markdown(answer)
+                    sources = []
+                    source_mode = "Documents"
+
+        total_sec = time.perf_counter() - t_total
+        used = cfg.get("_used_model") or cfg["model"]
+        fallback_used = cfg.get("_fallback_used")
+        fallback_note = f"Answered with fallback model: {fallback_used}" if fallback_used else None
+        meta_text = f"{used} · {len(sources)} sources · search {int(search_sec * 1000)}ms · total {total_sec:.2f}s"
+        return answer, sources, meta_text, source_mode, notice, fallback_note
+    finally:
+        _clear_retry()
 
 
 # --------------------------------------------------------------------------
@@ -2666,9 +3302,17 @@ def main() -> None:
         with st.chat_message(m["role"], avatar=avatar):
             if m["role"] == "assistant":
                 _render_answer_badge(m.get("source_mode"))
+                if m.get("fallback_note"):
+                    st.markdown(
+                        f'<div class="fo-fallback-note">{html.escape(m["fallback_note"])}</div>',
+                        unsafe_allow_html=True,
+                    )
                 if m.get("notice"):
                     st.info(m["notice"])
-            st.markdown(m["content"])
+            if m.get("is_error"):
+                st.error(m["content"])
+            else:
+                st.markdown(m["content"])
             if m.get("meta"):
                 st.markdown(f'<div class="fo-msg-meta">{html.escape(m["meta"])}</div>', unsafe_allow_html=True)
             if m["role"] == "assistant" and cfg["show_sources"]:
@@ -2725,7 +3369,6 @@ def main() -> None:
         st.warning(f"Session limit of {MAX_QUESTIONS_PER_SESSION} questions reached.")
         return
 
-    st.session_state.question_count += 1
     client = get_client(cfg["key"])
     history = list(st.session_state.messages)
 
@@ -2737,20 +3380,30 @@ def main() -> None:
     meta_text = ""
     source_mode: str | None = None
     notice: str | None = None
+    fallback_note: str | None = None
+    is_error = False
 
     with st.chat_message("assistant", avatar=":material/auto_awesome:"):
         try:
-            answer, sources, meta_text, source_mode, notice = _run_turn(client, cfg, history, prompt)
+            answer, sources, meta_text, source_mode, notice, fallback_note = _run_turn(client, cfg, history, prompt)
+            st.session_state.question_count += 1
             _render_answer_badge(source_mode)
+            if fallback_note:
+                st.markdown(
+                    f'<div class="fo-fallback-note">{html.escape(fallback_note)}</div>',
+                    unsafe_allow_html=True,
+                )
             if meta_text:
                 st.markdown(f'<div class="fo-msg-meta">{html.escape(meta_text)}</div>', unsafe_allow_html=True)
             if cfg["show_sources"]:
                 render_sources(sources)
         except Exception as e:
+            logger.exception("Gemini turn failed: %s", e)
             answer = explain(e)
             st.error(answer)
             sources = []
             source_mode = None
+            is_error = True
 
     st.session_state.messages.append({"role": "user", "content": prompt})
     st.session_state.messages.append(
@@ -2761,6 +3414,8 @@ def main() -> None:
             "meta": meta_text,
             "source_mode": source_mode,
             "notice": notice,
+            "fallback_note": fallback_note,
+            "is_error": is_error,
         }
     )
     st.rerun()
