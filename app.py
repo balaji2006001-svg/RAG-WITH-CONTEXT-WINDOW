@@ -111,10 +111,19 @@ MAX_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_UPLOAD_MB", "15"))
 MAX_SESSION_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_SESSION_MB", "40"))
 MAX_LINKS_PER_SESSION = int(os.environ.get("FOLIO_MAX_LINKS", "5"))
 MAX_LINK_BYTES = int(os.environ.get("FOLIO_MAX_LINK_MB", "5")) * 1024 * 1024
-MAX_LINK_TEXT_CHARS = int(os.environ.get("FOLIO_MAX_LINK_CHARS", "120000"))
+MAX_LINK_TEXT_CHARS = int(os.environ.get("FOLIO_MAX_LINK_CHARS", "30000"))
 MAX_LINK_REDIRECTS = 3
-LINK_TIMEOUT_SEC = 10
-LINK_USER_AGENT = "FolioRAG/1.0 (+https://github.com/balaji2006001-svg/RAG-WITH-CONTEXT-WINDOW)"
+LINK_TIMEOUT_SEC = 15
+MIN_LINK_TEXT_CHARS = 200
+LINK_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 WEB_MODES = [
     "Documents first, web as fallback",
@@ -1286,7 +1295,13 @@ def get_server_api_key() -> str:
 
 @st.cache_resource(show_spinner=False)
 def get_client(api_key: str):
-    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30000))
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=20000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 def _model_rank(name: str) -> tuple:
@@ -1530,18 +1545,18 @@ def embed_parallel(
     on_batch_done=None,
     on_retry=None,
 ) -> np.ndarray:
-    """Embed texts concurrently in batches of 100 while preserving order."""
+    """Embed texts concurrently in batches of 20 while preserving order."""
     if not texts:
         return np.empty((0, 0), dtype=np.float32)
 
-    batches = [texts[i : i + 100] for i in range(0, len(texts), 100)]
+    batches = [texts[i : i + 20] for i in range(0, len(texts), 20)]
     if len(batches) == 1:
         vectors = _embed_batch(client, model, batches[0], task, on_retry=on_retry)
         if on_batch_done:
             on_batch_done(1, 1)
     else:
         ordered: list[list[list[float]] | None] = [None] * len(batches)
-        workers = min(max_workers, len(batches))
+        workers = min(2, max_workers, len(batches))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             future_map = {
                 pool.submit(_embed_batch, client, model, batch, task): idx
@@ -1666,7 +1681,7 @@ def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
     # Step 2: Concurrent batch embedding across all new chunks
     all_new_chunks = [c for d in parsed_docs for c in d["chunks"]]
     all_texts = [c["text"] for c in all_new_chunks]
-    total_batches = max(1, (len(all_texts) + 99) // 100)
+    total_batches = max(1, (len(all_texts) + 19) // 20)
 
     def _on_batch(done_b: int, total_b: int) -> None:
         frac = 0.35 + 0.60 * (done_b / max(1, total_b))
@@ -1751,13 +1766,13 @@ def normalize_url(raw_url: str) -> str:
     if scheme not in ("http", "https"):
         raise ValueError("Only http:// and https:// URLs are supported.")
     if parts.username or parts.password:
-        raise ValueError("URLs with embedded credentials are not allowed.")
+        raise ValueError("This address is not allowed.")
     host = (parts.hostname or "").lower()
     if not host:
         raise ValueError("Invalid URL: missing hostname.")
     port = parts.port
     if port is not None and port not in (80, 443):
-        raise ValueError("Only standard ports 80 and 443 are allowed.")
+        raise ValueError("This address is not allowed (only ports 80 and 443 are allowed).")
     netloc = host if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443) else f"{host}:{port}"
     path = parts.path or "/"
     return urlunsplit((scheme, netloc, path, parts.query, ""))
@@ -1790,13 +1805,13 @@ def validate_public_url(raw_url: str) -> tuple[str, str]:
     port = parts.port or (443 if parts.scheme == "https" else 80)
 
     if host in ("localhost", "localhost.localdomain") or host.endswith((".localhost", ".local", ".internal")):
-        raise ValueError("Local or internal hostnames are not allowed.")
+        raise ValueError("This address is not allowed.")
 
     # Direct IP literal check before DNS lookup
     try:
         literal_ip = ipaddress.ip_address(host.strip("[]"))
         if _is_forbidden_ip(literal_ip):
-            raise ValueError("Private, loopback, or link-local IP addresses are not allowed.")
+            raise ValueError("This address is not allowed.")
         return normalized, host
     except ValueError as ve:
         if "not allowed" in str(ve):
@@ -1810,13 +1825,52 @@ def validate_public_url(raw_url: str) -> tuple[str, str]:
     if not addr_infos:
         raise ValueError("Could not resolve the URL hostname.")
 
+    has_valid_ip = False
     for info in addr_infos:
         ip_str = info[4][0].split("%")[0]
-        ip_obj = ipaddress.ip_address(ip_str)
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
         if _is_forbidden_ip(ip_obj):
-            raise ValueError("Blocked URL: resolves to a private, loopback, or local IP address.")
+            raise ValueError("This address is not allowed.")
+        has_valid_ip = True
+
+    if not has_valid_ip:
+        raise ValueError("Could not resolve a valid public IP for this URL.")
 
     return normalized, host
+
+
+class _LinkFetchBlocked(ValueError):
+    """Raised when direct HTTP fetch is blocked, JS-gated, or yields too little text."""
+
+
+def _is_text_like(raw_bytes: bytes, content_type: str) -> tuple[bool, str]:
+    """Check Content-Type or sniff bytes when Content-Type is missing or unusual."""
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct in ("text/html", "application/xhtml+xml", "text/plain", "text/markdown", "text/x-markdown"):
+        return True, ct
+    if ct.startswith(("image/", "video/", "audio/", "font/")) or ct in (
+        "application/pdf",
+        "application/zip",
+        "application/gzip",
+        "application/x-tar",
+    ):
+        return False, ct
+
+    # Sniff sample when Content-Type is missing or odd (e.g. application/octet-stream)
+    sample = raw_bytes[:2048]
+    if b"\x00" in sample:
+        return False, ct
+    text_sample = sample.decode("utf-8", errors="ignore").lstrip().lower()
+    if any(tok in text_sample for tok in ("<!doctype html", "<html", "<head", "<body", "<title", "<article")):
+        return True, "text/html"
+    if not ct or ct == "application/octet-stream":
+        printable = sum(ch.isprintable() or ch in "\r\n\t" for ch in text_sample)
+        if text_sample and (printable / max(1, len(text_sample))) > 0.85:
+            return True, "text/plain"
+    return False, ct
 
 
 def extract_link_text(body: str, content_type: str) -> tuple[str, str]:
@@ -1835,7 +1889,10 @@ def extract_link_text(body: str, content_type: str) -> tuple[str, str]:
             extracted = ""
 
     if BeautifulSoup is not None:
-        soup = BeautifulSoup(body, "html.parser")
+        try:
+            soup = BeautifulSoup(body, "lxml")
+        except Exception:
+            soup = BeautifulSoup(body, "html.parser")
         if soup.title and soup.title.string:
             title = re.sub(r"\s+", " ", soup.title.string).strip()
         if not extracted:
@@ -1846,7 +1903,6 @@ def extract_link_text(body: str, content_type: str) -> tuple[str, str]:
             extracted = "\n".join(ln for ln in lines if ln)
             extracted = re.sub(r"\n{3,}", "\n\n", extracted).strip()
     elif not extracted:
-        # Minimal regex fallback if neither trafilatura nor BeautifulSoup is installed
         m = re.search(r"<title[^>]*>(.*?)</title>", body, flags=re.IGNORECASE | re.DOTALL)
         title = html.unescape(re.sub(r"\s+", " ", m.group(1)).strip()) if m else ""
         cleaned = re.sub(r"<(script|style|noscript|nav|footer)[^>]*>.*?</\1>", " ", body, flags=re.IGNORECASE | re.DOTALL)
@@ -1856,74 +1912,228 @@ def extract_link_text(body: str, content_type: str) -> tuple[str, str]:
     return title[:160], extracted
 
 
-def fetch_link_content(raw_url: str) -> dict:
-    """Safely fetch and extract readable text from a public http/https URL."""
+def _github_readme_candidates(url: str) -> list[str]:
+    """If URL points to a GitHub repository root/tree, return raw README candidate URLs."""
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() != "github.com":
+        return []
+    segs = [s for s in parts.path.strip("/").split("/") if s]
+    if len(segs) < 2:
+        return []
+    owner, repo = segs[0], segs[1].removesuffix(".git")
+    # Skip GitHub non-repo top-level paths
+    if owner in ("features", "explore", "topics", "trending", "collections", "orgs", "users", "settings", "login"):
+        return []
+    # Handle repo root or /tree/<branch>
+    branch = "HEAD"
+    if len(segs) >= 4 and segs[2] == "tree":
+        branch = segs[3]
+    elif len(segs) > 2:
+        return []
+
+    branches = [branch] if branch != "HEAD" else ["HEAD", "main", "master"]
+    filenames = ["README.md", "readme.md", "README.rst", "README.txt", "README"]
+    return [
+        f"https://raw.githubusercontent.com/{owner}/{repo}/{b}/{fn}"
+        for b in branches
+        for fn in filenames
+    ]
+
+
+def _http_get_once(url: str) -> tuple[str, str, int, str, bytes]:
+    """Fetch URL with manual SSRF-checked redirects (max 3). Returns (final_url, domain, status, content_type, raw_bytes)."""
+    current_url, domain = validate_public_url(url)
+    for hop in range(MAX_LINK_REDIRECTS + 1):
+        current_url, domain = validate_public_url(current_url)
+        with requests.get(
+            current_url,
+            headers=LINK_HEADERS,
+            timeout=LINK_TIMEOUT_SEC,
+            allow_redirects=False,
+            stream=True,
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                if not location:
+                    raise ValueError("The page returned an invalid redirect.")
+                if hop >= MAX_LINK_REDIRECTS:
+                    raise ValueError("Too many redirects while fetching this link.")
+                current_url = urljoin(current_url, location)
+                continue
+
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit() and int(cl) > MAX_LINK_BYTES:
+                raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
+
+            chunks_buf: list[bytes] = []
+            total_len = 0
+            for chunk_b in resp.iter_content(chunk_size=65536):
+                if not chunk_b:
+                    continue
+                total_len += len(chunk_b)
+                if total_len > MAX_LINK_BYTES:
+                    raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
+                chunks_buf.append(chunk_b)
+
+            raw_bytes = b"".join(chunks_buf)
+            ct = resp.headers.get("Content-Type") or ""
+            enc = resp.encoding or resp.apparent_encoding or "utf-8"
+            return current_url, domain, resp.status_code, f"{ct}||{enc}", raw_bytes
+    raise ValueError("Too many redirects while fetching this link.")
+
+
+def _fetch_http_with_retry(url: str) -> tuple[str, str, int, str, str, bytes]:
+    """Fetch a public URL, retrying once on transient network/server errors."""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            final_url, domain, status, ct_enc, raw_bytes = _http_get_once(url)
+            if status in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(0.8)
+                continue
+            ct, enc = ct_enc.split("||", 1)
+            return final_url, domain, status, ct, enc, raw_bytes
+        except requests.Timeout as e:
+            last_exc = e
+            if attempt == 0:
+                time.sleep(0.8)
+                continue
+            logger.warning("Timed out fetching URL %s: %s", url, e)
+            raise ValueError("Timed out while trying to reach this page.") from e
+        except requests.RequestException as e:
+            last_exc = e
+            if attempt == 0:
+                time.sleep(0.8)
+                continue
+            logger.warning("Network error fetching URL %s: %s", url, e)
+            raise ValueError("Could not connect to this page.") from e
+    raise ValueError("Timed out while trying to reach this page.") from last_exc
+
+
+def _extract_with_url_context(client, url: str, cfg: dict | None = None) -> tuple[str, str]:
+    """Fallback: ask Gemini with UrlContext tool to read and extract readable text from a URL."""
+    if client is None or types is None:
+        return "", ""
+    primary = (cfg or {}).get("model") or DEFAULT_CHAT_MODEL
+    candidates = _model_candidates(primary, (cfg or {}).get("avail_models"))
+    prompt = (
+        f"Read the web page at {url} and extract its page title and main readable content accurately. "
+        "Return the title on the first line as 'TITLE: <title>' followed by the main text content. "
+        "If the page cannot be read because it requires login or is blocked, reply with 'UNREADABLE: <reason>'."
+    )
+    tool = types.Tool(url_context=types.UrlContext())
+    for cand in candidates[:2]:
+        try:
+            res = with_retry(
+                lambda m=cand: client.models.generate_content(
+                    model=m,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(tools=[tool], temperature=0.0),
+                ),
+                tries=2,
+            )
+            txt = (getattr(res, "text", None) or "").strip()
+            if not txt or txt.upper().startswith("UNREADABLE:"):
+                continue
+            title = ""
+            body = txt
+            if txt.startswith("TITLE:"):
+                first, _, rest = txt.partition("\n")
+                title = first.removeprefix("TITLE:").strip()[:160]
+                body = rest.strip()
+            if len(body) >= 40:
+                return title, body
+        except Exception as e:
+            logger.warning("UrlContext extraction fallback failed on %s with %s: %s", url, cand, e)
+            continue
+    return "", ""
+
+
+def fetch_link_content(raw_url: str, client=None, cfg: dict | None = None) -> dict:
+    """Safely fetch and extract readable text from a public URL (with GitHub README & UrlContext fallbacks)."""
     if requests is None:
         raise RuntimeError("Link fetching requires the `requests` package.")
 
-    current_url, domain = validate_public_url(raw_url)
-    headers = {
-        "User-Agent": LINK_USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
-    }
+    validated_url, domain = validate_public_url(raw_url)
 
-    final_resp_url = current_url
-    raw_bytes = b""
-    content_type = ""
-    encoding = "utf-8"
-
-    for hop in range(MAX_LINK_REDIRECTS + 1):
-        current_url, domain = validate_public_url(current_url)
+    # 1. For GitHub repository URLs, fetch the raw README directly
+    gh_candidates = _github_readme_candidates(validated_url)
+    for gh_raw_url in gh_candidates:
         try:
-            with requests.get(
-                current_url,
-                headers=headers,
-                timeout=LINK_TIMEOUT_SEC,
-                allow_redirects=False,
-                stream=True,
-            ) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("Location")
-                    if not location:
-                        raise ValueError("Couldn't read text from this page.")
-                    if hop >= MAX_LINK_REDIRECTS:
-                        raise ValueError("Too many redirects while fetching this link.")
-                    current_url = urljoin(current_url, location)
-                    continue
+            final_url, gh_domain, status, ct, enc, raw_bytes = _fetch_http_with_retry(gh_raw_url)
+            if status == 200 and raw_bytes:
+                text = raw_bytes.decode(enc, errors="ignore").strip()
+                if len(text) >= 40:
+                    repo_label = "/".join(urlsplit(validated_url).path.strip("/").split("/")[:2])
+                    truncated = False
+                    if len(text) > MAX_LINK_TEXT_CHARS:
+                        text = text[:MAX_LINK_TEXT_CHARS].rsplit(" ", 1)[0].strip()
+                        truncated = True
+                    return {
+                        "url": validated_url,
+                        "domain": domain,
+                        "title": f"{repo_label} (README)",
+                        "text": text,
+                        "truncated": truncated,
+                        "via_url_context": False,
+                    }
+        except ValueError:
+            continue
 
-                if resp.status_code >= 400:
-                    raise ValueError("Couldn't read text from this page.")
+    # 2. Standard HTTP fetch with browser-like headers, redirect SSRF checks, and content sniffing
+    blocked_reason: str | None = None
+    final_resp_url = validated_url
+    title = ""
+    text = ""
 
-                content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                if content_type and content_type not in ("text/html", "application/xhtml+xml", "text/plain", "text/markdown"):
-                    raise ValueError(f"Unsupported page content type ({content_type}). Only HTML and plain text are supported.")
+    try:
+        final_resp_url, domain, status, ct, raw_enc, raw_bytes = _fetch_http_with_retry(validated_url)
+        if status == 403:
+            blocked_reason = "This site blocked automated access (403)."
+        elif status == 429:
+            blocked_reason = "This site rate-limited requests (429)."
+        elif status == 401:
+            blocked_reason = "This page needs JavaScript or a login."
+        elif status == 404:
+            raise ValueError("Page not found (404).")
+        elif status >= 400:
+            blocked_reason = f"Couldn't read text from this page (HTTP {status})."
+        else:
+            ok_type, sniffed_ct = _is_text_like(raw_bytes, ct)
+            if not ok_type:
+                raise ValueError(f"Unsupported page content type ({sniffed_ct or 'binary'}). Only HTML and plain text are supported.")
+            body = raw_bytes.decode(raw_enc, errors="ignore")
+            title, text = extract_link_text(body, sniffed_ct)
+            low_body = body.lower()
+            if len(text.strip()) < MIN_LINK_TEXT_CHARS:
+                if any(k in low_body for k in ("enable javascript", "requires javascript", "sign in", "log in", "captcha")):
+                    blocked_reason = "This page needs JavaScript or a login."
+                else:
+                    blocked_reason = "The page has too little readable text."
+    except ValueError:
+        raise
 
-                cl = resp.headers.get("Content-Length")
-                if cl and cl.isdigit() and int(cl) > MAX_LINK_BYTES:
-                    raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
+    # 3. Fallback to Gemini UrlContext when blocked (403/429) or too little text (< 200 chars)
+    via_url_context = False
+    if blocked_reason is not None and client is not None:
+        uc_title, uc_text = _extract_with_url_context(client, final_resp_url, cfg)
+        if len(uc_text.strip()) >= 40:
+            title = uc_title or title
+            text = uc_text
+            blocked_reason = None
+            via_url_context = True
 
-                chunks_buf: list[bytes] = []
-                total_len = 0
-                for chunk_b in resp.iter_content(chunk_size=65536):
-                    if not chunk_b:
-                        continue
-                    total_len += len(chunk_b)
-                    if total_len > MAX_LINK_BYTES:
-                        raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
-                    chunks_buf.append(chunk_b)
+    if blocked_reason is not None:
+        # Preserve small static pages like example.com (40..199 chars) if no login/JS/HTTP error
+        if blocked_reason == "The page has too little readable text." and len(text.strip()) >= 40:
+            pass
+        elif len(text.strip()) < 40 and blocked_reason == "The page has too little readable text.":
+            raise _LinkFetchBlocked("The page has no readable text.")
+        else:
+            raise _LinkFetchBlocked(blocked_reason)
 
-                raw_bytes = b"".join(chunks_buf)
-                encoding = resp.encoding or resp.apparent_encoding or "utf-8"
-                final_resp_url = current_url
-                break
-        except requests.RequestException as e:
-            logger.warning("Failed fetching URL %s: %s", current_url, e)
-            raise ValueError("Couldn't read text from this page.") from e
-
-    body = raw_bytes.decode(encoding, errors="ignore")
-    title, text = extract_link_text(body, content_type)
     if len(text.strip()) < 40:
-        raise ValueError("Couldn't read text from this page.")
+        raise ValueError("The page has no readable text.")
 
     truncated = False
     if len(text) > MAX_LINK_TEXT_CHARS:
@@ -1936,6 +2146,7 @@ def fetch_link_content(raw_url: str) -> dict:
         "title": title or domain,
         "text": text,
         "truncated": truncated,
+        "via_url_context": via_url_context,
     }
 
 
@@ -1963,12 +2174,12 @@ def ingest_link(client, raw_url: str, cfg: dict) -> tuple[bool, str]:
 
     t_start = time.perf_counter()
     try:
-        page_data = fetch_link_content(validated_url)
+        page_data = fetch_link_content(validated_url, client=client, cfg=cfg)
     except ValueError as e:
         return False, str(e)
     except Exception as e:
         logger.exception("Unexpected error fetching URL %s: %s", validated_url, e)
-        return False, "Couldn't read text from this page."
+        return False, "Could not read this page due to an unexpected error."
 
     final_url = page_data["url"]
     if _url_already_indexed(final_url):
@@ -2024,7 +2235,9 @@ def ingest_link(client, raw_url: str, cfg: dict) -> tuple[bool, str]:
         "seconds": round(total_sec, 2),
         "truncated": page_data["truncated"],
     }
-    msg = f"Indexed {len(passages)} passages from {page_data['domain']} in {total_sec:.2f}s."
+    msg = f"Added '{page_data['title']}' ({len(passages)} passages indexed in {total_sec:.2f}s)."
+    if page_data.get("via_url_context"):
+        msg += " Extracted via Gemini URL context."
     if page_data["truncated"]:
         msg += f" Note: page text was truncated at {MAX_LINK_TEXT_CHARS:,} characters."
     return True, msg
@@ -2035,7 +2248,8 @@ def ingest_link(client, raw_url: str, cfg: dict) -> tuple[bool, str]:
 # --------------------------------------------------------------------------
 
 SYSTEM_PROMPT = (
-    "You answer questions accurately using only the numbered context passages provided. "
+    "You answer questions accurately using only the numbered document and link context passages provided. "
+    "Each passage is labeled with its file name or link URL. "
     "Cite supporting passages inline using square brackets like [1] or [2][3]. "
     "If the passages do not contain enough evidence, say so clearly and do not guess. "
     "Structure answers cleanly using concise paragraphs, bold key terms, or bullet points."
@@ -2082,12 +2296,16 @@ def explain(e: Exception) -> str:
     if any(k in m for k in ("API key", "API_KEY_INVALID", "401", "403", "PERMISSION_DENIED", "UNAUTHENTICATED")):
         return "API authentication failed. Please contact the app owner to check the server-side GEMINI_API_KEY configuration."
     if "400" in m or "INVALID_ARGUMENT" in m:
-        return "The request was rejected by the AI service. Please rephrase your question and try again."
-    if _is_transient_error(e) or "429" in m or "503" in m or "RESOURCE_EXHAUSTED" in m or "UNAVAILABLE" in m or "quota" in low or "rate limit" in low:
+        return "The AI request could not be processed. Please rephrase your question and try again."
+    if "429" in m or "RESOURCE_EXHAUSTED" in m or "quota" in low or "rate limit" in low:
+        return "Google's AI service is busy right now. Please try again in a minute."
+    if _is_transient_error(e) or "503" in m or "UNAVAILABLE" in m:
         return "Google's AI service is busy right now. Please try again in a minute."
     if "404" in m or "NOT_FOUND" in m:
-        return "The selected model was not found. Choose an available model under Engine & Model Settings."
-    return "Something went wrong while generating an answer. Please try again."
+        return "The selected AI model is currently unavailable. Choose an available model under Engine & Model Settings."
+    if any(k in low for k in ("timeout", "timed out", "getaddrinfo", "connecterror", "connection")):
+        return "Network error while contacting Google's AI service. Please try again shortly."
+    return f"Unable to complete the request ({type(e).__name__}). Please try again."
 
 
 def _model_candidates(primary: str, avail: list[str] | None = None) -> list[str]:
@@ -2137,7 +2355,10 @@ def _condense_query(
     fallback_models: list[str] | None = None,
     on_retry=None,
 ) -> str:
-    convo = "\n".join(f"{m['role']}: {m['content'][:450]}" for m in history[-4:])
+    clean_hist = [m for m in history if not m.get("is_error")]
+    if not clean_hist:
+        return question
+    convo = "\n".join(f"{m['role']}: {m['content'][:450]}" for m in clean_hist[-4:])
     prompt = (
         "Rewrite the final question into a concise standalone search query using the conversation context. "
         "Return ONLY the search query.\n\n"
@@ -2253,6 +2474,10 @@ def retrieve_parallel(
 
     order = np.argsort(-scores)[: cfg["top_k"]]
     hits = [(int(i), float(scores[i])) for i in order if scores[i] >= cfg["min_score"]]
+    # For generic overview/summary requests over an indexed source, fall back to leading passages
+    if not hits and re.search(r"\b(summarize|summary|overview|what'?s\s+on|what\s+is\s+on|describe)\b", prompt, re.IGNORECASE):
+        valid_indices = [i for i in range(len(chunks)) if mask is None or mask[i]]
+        hits = [(i, max(0.0, float(scores[i]))) for i in valid_indices[: cfg["top_k"]]]
     return hits, search_query, time.perf_counter() - t0
 
 
@@ -2396,8 +2621,14 @@ def _open_stream(
     cfg: dict,
     system_instruction: str = SYSTEM_PROMPT,
     use_web: bool = False,
+    use_url_context: bool = False,
 ):
-    tools = [types.Tool(google_search=types.GoogleSearch())] if use_web else None
+    tools_list = []
+    if use_web:
+        tools_list.append(types.Tool(google_search=types.GoogleSearch()))
+    if use_url_context:
+        tools_list.append(types.Tool(url_context=types.UrlContext()))
+    tools = tools_list or None
     gen_cfg = _build_gen_config(
         model,
         cfg["temperature"],
@@ -2435,6 +2666,13 @@ def _format_passage_label(c: dict) -> str:
     return f"{c['doc']}{', page ' + str(c['page']) if c.get('page') else ''}"
 
 
+SYSTEM_PROMPT_URL_CONTEXT = (
+    "You answer questions accurately using the web page URLs provided via the URL context tool. "
+    "Cite the provided URL(s) cleanly using [1] (or [1], [2] for multiple URLs). "
+    "If the page cannot be read or lacks the answer, say so clearly and do not guess."
+)
+
+
 def stream_answer(
     client,
     cfg: dict,
@@ -2446,11 +2684,18 @@ def stream_answer(
     grounding_state: dict | None = None,
     on_retry=None,
     on_stream_ready=None,
+    url_context_urls: list[str] | None = None,
 ):
-    convo = "\n".join(f"{m['role']}: {m['content'][:700]}" for m in history[-6:]) or "(none)"
+    clean_hist = [m for m in history if not m.get("is_error")]
+    convo = "\n".join(f"{m['role']}: {m['content'][:700]}" for m in clean_hist[-6:]) or "(none)"
     use_web = mode_type in ("web", "combined")
+    use_url_context = mode_type == "url_context"
 
-    if mode_type == "web":
+    if use_url_context:
+        sys_inst = SYSTEM_PROMPT_URL_CONTEXT
+        url_lines = "\n".join(f"[{idx}] {u}" for idx, u in enumerate(url_context_urls or [], 1))
+        contents = f"Reference URL(s):\n{url_lines}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
+    elif mode_type == "web":
         sys_inst = SYSTEM_PROMPT_WEB
         q_block = (
             f"Standalone search query: {search_query}\nUser question: {question}"
@@ -2492,6 +2737,7 @@ def stream_answer(
                     cfg,
                     system_instruction=sys_inst,
                     use_web=use_web,
+                    use_url_context=use_url_context,
                 ),
                 tries=4,
                 on_retry=on_retry,
@@ -3036,13 +3282,30 @@ def _render_missing_key_notice() -> None:
     )
 
 
-def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str, list[dict], str, str | None, str | None, str | None]:
-    """Execute retrieval and/or web search for one user question."""
+_PROMPT_URL_RE = re.compile(r"(?:https?|file|ftp)://[^\s<>\"']+", re.IGNORECASE)
+_LINK_REF_RE = re.compile(
+    r"\b(?:the|this|that|above|added)\s+links?\b|\b(?:on|in|from|summarize|read|check)\s+the\s+link\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_urls_from_prompt(prompt: str) -> list[str]:
+    urls: list[str] = []
+    for raw in _PROMPT_URL_RE.findall(prompt or ""):
+        cleaned = raw.rstrip(".,;:!?)]}\"'")
+        if cleaned and cleaned not in urls:
+            urls.append(cleaned)
+    return urls
+
+
+def _prompt_refers_to_link(prompt: str) -> bool:
+    return bool(_LINK_REF_RE.search(prompt or ""))
+
+
+def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str, list[dict], str, str | None, str | None, str | None, bool]:
+    """Execute link auto-ingestion, retrieval, and/or web search for one user question."""
     t_total = time.perf_counter()
     effective_mode = cfg["search_mode"]
-    has_docs = bool(st.session_state.docs)
-    search_docs = has_docs and effective_mode in ("Documents first, web as fallback", "Documents + web", "Documents only")
-
     retry_slot = st.empty()
 
     def _on_retry(attempt: int, tries: int, delay: float, exc: Exception) -> None:
@@ -3052,13 +3315,96 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
         retry_slot.empty()
 
     try:
+        cfg["_fallback_used"] = None
+        urls_in_prompt = _extract_urls_from_prompt(prompt)
+        direct_url_fallback: list[str] = []
+        link_notices: list[str] = []
+        effective_prompt = prompt
+
+        # 1. Auto-fetch and index any URLs pasted directly in the chat message
+        if urls_in_prompt:
+            remaining_text = _PROMPT_URL_RE.sub("", prompt).strip(" \t\r\n.,:;!?-")
+            if not remaining_text:
+                effective_prompt = "Summarize the main points of the provided link with citations."
+
+            for raw_u in urls_in_prompt:
+                try:
+                    norm_u, _ = validate_public_url(raw_u)
+                except ValueError as ve:
+                    err_msg = str(ve)
+                    st.warning(err_msg)
+                    return err_msg, [], "", None, None, None, False
+
+                if not _url_already_indexed(norm_u):
+                    with st.status(f"Fetching {norm_u}...", expanded=False) as link_st:
+                        ok, link_msg = ingest_link(client, norm_u, cfg)
+                        if ok:
+                            link_st.update(label=link_msg, state="complete")
+                            link_notices.append(link_msg)
+                        elif "not allowed" in link_msg.lower() or "only http" in link_msg.lower() or "session link limit" in link_msg.lower():
+                            link_st.update(label=link_msg, state="error")
+                            st.warning(link_msg)
+                            return link_msg, [], "", None, None, None, False
+                        else:
+                            link_st.update(label="Using Gemini URL context for this link...", state="complete")
+                            direct_url_fallback.append(norm_u)
+
+        # 2. If user refers to "the link" when no links are indexed and no URL was pasted
+        has_indexed_links = any(d.get("source_type") == "link" for d in st.session_state.docs.values())
+        if not urls_in_prompt and not has_indexed_links and _prompt_refers_to_link(prompt):
+            answer = "I don't have a link yet. Paste a URL in the chat or use Add a link in the sidebar."
+            st.markdown(answer)
+            return answer, [], "", None, None, None, False
+
+        # 3. Direct UrlContext answer if pasted URL(s) could not be scraped/indexed locally
+        if direct_url_fallback:
+            grounding_state: dict = {}
+            answer = str(
+                st.write_stream(
+                    stream_answer(
+                        client,
+                        cfg,
+                        effective_prompt,
+                        [],
+                        history,
+                        mode_type="url_context",
+                        url_context_urls=direct_url_fallback,
+                        grounding_state=grounding_state,
+                        on_retry=_on_retry,
+                        on_stream_ready=_clear_retry,
+                    )
+                )
+                or ""
+            )
+            sources = [
+                {
+                    "n": idx,
+                    "type": "link",
+                    "doc": u,
+                    "title": urlsplit(u).netloc or u,
+                    "url": u,
+                    "score": 1.0,
+                    "text": "Read directly via Gemini URL Context.",
+                }
+                for idx, u in enumerate(direct_url_fallback, 1)
+            ]
+            total_sec = time.perf_counter() - t_total
+            used = cfg.get("_used_model") or cfg["model"]
+            fallback_used = cfg.get("_fallback_used")
+            fallback_note = f"Answered with fallback model: {fallback_used}" if fallback_used else None
+            meta_text = f"{used} · {len(sources)} sources · total {total_sec:.2f}s"
+            return answer, sources, meta_text, "Links", " | ".join(link_notices) or None, fallback_note, True
+
+        has_docs = bool(st.session_state.docs)
+        search_docs = has_docs and effective_mode in ("Documents first, web as fallback", "Documents + web", "Documents only")
+
         status_label = "Searching documents & links..." if search_docs else "Preparing search query..."
         with st.status(status_label, expanded=False) as status:
             hits, search_query, search_sec = retrieve_parallel(
                 client,
                 cfg,
                 history,
-                prompt,
+                effective_prompt,
                 search_docs=search_docs,
                 on_retry=_on_retry,
             )
@@ -3099,13 +3445,11 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                     }
                 )
 
-        grounding_state: dict = {}
+        grounding_state = {}
         sources: list[dict] = []
         source_mode: str | None = None
-        notice: str | None = None
+        notice: str | None = " | ".join(link_notices) if link_notices else None
         answer = ""
-        ran_web = False
-        cfg["_fallback_used"] = None
 
         if effective_mode == "Documents only":
             if not doc_passages:
@@ -3117,13 +3461,13 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                 st.markdown(answer)
                 source_mode = "Documents"
                 meta_text = f"0 matches · {int(search_sec * 1000)}ms search"
-                return answer, [], meta_text, source_mode, None, None
+                return answer, [], meta_text, source_mode, notice, None, True
             answer = str(
                 st.write_stream(
                     stream_answer(
                         client,
                         cfg,
-                        prompt,
+                        effective_prompt,
                         doc_passages,
                         history,
                         mode_type="docs",
@@ -3143,7 +3487,7 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                         stream_answer(
                             client,
                             cfg,
-                            prompt,
+                            effective_prompt,
                             doc_passages,
                             history,
                             mode_type="docs",
@@ -3157,13 +3501,12 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                 source_mode = _compute_source_mode(sources, ran_web=False)
             else:
                 try:
-                    ran_web = True
                     answer = str(
                         st.write_stream(
                             stream_answer(
                                 client,
                                 cfg,
-                                prompt,
+                                effective_prompt,
                                 [],
                                 history,
                                 mode_type="web",
@@ -3196,13 +3539,12 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
         else:  # "Documents + web"
             mode_type = "combined" if doc_passages else "web"
             try:
-                ran_web = True
                 answer = str(
                     st.write_stream(
                         stream_answer(
                             client,
                             cfg,
-                            prompt,
+                            effective_prompt,
                             doc_passages,
                             history,
                             mode_type=mode_type,
@@ -3219,9 +3561,11 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                 sources = doc_sources + web_sources
                 source_mode = _compute_source_mode(sources, ran_web=not doc_sources)
             except Exception as web_err:
-                if _is_rate_or_auth_error(web_err) or _is_transient_error(web_err):
+                if not doc_passages and (_is_rate_or_auth_error(web_err) or _is_transient_error(web_err)):
                     raise
-                logger.warning("Combined web search failed: %s", web_err)
+                if _is_rate_or_auth_error(web_err) and any(k in str(web_err) for k in ("401", "403", "API key", "API_KEY_INVALID")):
+                    raise
+                logger.warning("Combined web search failed, falling back to docs/links: %s", web_err)
                 notice = (
                     "Web search is unavailable right now; answering from uploaded documents & links only."
                     if doc_passages
@@ -3234,7 +3578,7 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                             stream_answer(
                                 client,
                                 cfg,
-                                prompt,
+                                effective_prompt,
                                 doc_passages,
                                 history,
                                 mode_type="docs",
@@ -3257,7 +3601,7 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
         fallback_used = cfg.get("_fallback_used")
         fallback_note = f"Answered with fallback model: {fallback_used}" if fallback_used else None
         meta_text = f"{used} · {len(sources)} sources · search {int(search_sec * 1000)}ms · total {total_sec:.2f}s"
-        return answer, sources, meta_text, source_mode, notice, fallback_note
+        return answer, sources, meta_text, source_mode, notice, fallback_note, True
     finally:
         _clear_retry()
 
@@ -3385,8 +3729,11 @@ def main() -> None:
 
     with st.chat_message("assistant", avatar=":material/auto_awesome:"):
         try:
-            answer, sources, meta_text, source_mode, notice, fallback_note = _run_turn(client, cfg, history, prompt)
-            st.session_state.question_count += 1
+            answer, sources, meta_text, source_mode, notice, fallback_note, counted = _run_turn(
+                client, cfg, history, prompt
+            )
+            if counted:
+                st.session_state.question_count += 1
             _render_answer_badge(source_mode)
             if fallback_note:
                 st.markdown(
