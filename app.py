@@ -15,6 +15,7 @@ Run
 
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import html
@@ -49,6 +50,10 @@ try:
     import trafilatura
 except ImportError:
     trafilatura = None
+try:
+    from PIL import Image as PILImage
+except ImportError:
+    PILImage = None
 try:
     from pypdf import PdfReader
 except ImportError:
@@ -111,17 +116,23 @@ MAX_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_UPLOAD_MB", "15"))
 MAX_SESSION_UPLOAD_MB = int(os.environ.get("FOLIO_MAX_SESSION_MB", "40"))
 MAX_LINKS_PER_SESSION = int(os.environ.get("FOLIO_MAX_LINKS", "5"))
 MAX_LINK_BYTES = int(os.environ.get("FOLIO_MAX_LINK_MB", "5")) * 1024 * 1024
+MAX_IMAGE_MB = int(os.environ.get("FOLIO_MAX_IMAGE_MB", "5"))
+MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024
+MAX_IMAGES_PER_SESSION = int(os.environ.get("FOLIO_MAX_IMAGES", "10"))
 MAX_LINK_TEXT_CHARS = int(os.environ.get("FOLIO_MAX_LINK_CHARS", "30000"))
 MAX_LINK_REDIRECTS = 3
 LINK_TIMEOUT_SEC = 15
 MIN_LINK_TEXT_CHARS = 200
+IMAGE_UPLOAD_EXTS = ("png", "jpg", "jpeg", "webp")
+UPLOAD_FILE_TYPES = ["pdf", "docx", "txt", "md", "png", "jpg", "jpeg", "webp"]
+SUPPORTED_IMAGE_MIMES = ("image/jpeg", "image/png", "image/webp", "image/gif")
 LINK_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,text/plain,image/*;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
@@ -572,6 +583,14 @@ footer, [data-testid="stDecoration"] { display: none !important; }
   color: var(--muted);
   margin-top: 0.25rem;
 }
+.fo-thumb {
+  width: 38px;
+  height: 38px;
+  object-fit: cover;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  flex-shrink: 0;
+}
 
 /* Empty State */
 .fo-empty {
@@ -807,6 +826,10 @@ footer, [data-testid="stDecoration"] { display: none !important; }
 .src-type-link {
   border-color: rgba(125, 254, 125, 0.42);
   background: var(--ok-bg);
+}
+.src-type-image {
+  border-color: rgba(254, 222, 0, 0.45);
+  background: var(--warn-bg);
 }
 .src-url {
   font-size: 0.76rem;
@@ -1253,6 +1276,7 @@ def init_state() -> None:
         "question_count": 0,
         "session_files_count": 0,
         "session_links_count": 0,
+        "session_images_count": 0,
         "session_upload_bytes": 0,
         "link_url_input": "",
         "clear_link_input": False,
@@ -1295,13 +1319,7 @@ def get_server_api_key() -> str:
 
 @st.cache_resource(show_spinner=False)
 def get_client(api_key: str):
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=20000,
-            retry_options=types.HttpRetryOptions(attempts=1),
-        ),
-    )
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30000))
 
 
 def _model_rank(name: str) -> tuple:
@@ -1545,18 +1563,18 @@ def embed_parallel(
     on_batch_done=None,
     on_retry=None,
 ) -> np.ndarray:
-    """Embed texts concurrently in batches of 20 while preserving order."""
+    """Embed texts concurrently in batches of 100 while preserving order."""
     if not texts:
         return np.empty((0, 0), dtype=np.float32)
 
-    batches = [texts[i : i + 20] for i in range(0, len(texts), 20)]
+    batches = [texts[i : i + 100] for i in range(0, len(texts), 100)]
     if len(batches) == 1:
         vectors = _embed_batch(client, model, batches[0], task, on_retry=on_retry)
         if on_batch_done:
             on_batch_done(1, 1)
     else:
         ordered: list[list[list[float]] | None] = [None] * len(batches)
-        workers = min(2, max_workers, len(batches))
+        workers = min(max_workers, len(batches))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             future_map = {
                 pool.submit(_embed_batch, client, model, batch, task): idx
@@ -1604,32 +1622,170 @@ def _parse_and_chunk_file(name: str, data: bytes, chunk_size: int, overlap: int)
     }
 
 
+IMAGE_DESCRIBE_PROMPT = (
+    "Describe this image thoroughly for search and question answering. Include:\n"
+    "1. Main objects, subjects, and scene.\n"
+    "2. Colors, materials, and visual appearance.\n"
+    "3. Brand, make, model, trim, or product name if visible.\n"
+    "4. All visible text, numbers, logos, signs, or labels (exact OCR).\n"
+    "5. Any notable details, layout, or context."
+)
+
+
+def _sniff_image_mime(raw_bytes: bytes, content_type: str = "") -> str | None:
+    """Detect supported image MIME type (JPEG, PNG, WebP, GIF) via magic bytes or Content-Type."""
+    if not raw_bytes:
+        return None
+    head = raw_bytes[:32]
+    head_low = raw_bytes[:256].lstrip().lower()
+    if head_low.startswith((b"<!doctype", b"<html", b"<head", b"<svg", b"{")):
+        return None
+
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct == "image/jpg":
+        ct = "image/jpeg"
+    if ct in SUPPORTED_IMAGE_MIMES:
+        return ct
+    return None
+
+
+def _decode_text_bytes(raw_bytes: bytes, header_encoding: str = "") -> str:
+    """Safely decode fetched text bytes without touching consumed requests.Response.apparent_encoding."""
+    if not raw_bytes:
+        return ""
+    if header_encoding:
+        try:
+            return raw_bytes.decode(header_encoding, errors="ignore")
+        except LookupError:
+            pass
+    m = re.search(rb'charset=["\']?([a-zA-Z0-9_\-]+)', raw_bytes[:4096], flags=re.IGNORECASE)
+    if m:
+        try:
+            return raw_bytes.decode(m.group(1).decode("ascii", errors="ignore"), errors="ignore")
+        except LookupError:
+            pass
+    try:
+        from charset_normalizer import from_bytes
+        best = from_bytes(raw_bytes[:65536]).best()
+        if best and best.encoding:
+            return raw_bytes.decode(best.encoding, errors="ignore")
+    except Exception:
+        pass
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def _make_thumbnail_uri(raw_bytes: bytes, mime_type: str) -> str:
+    """Create a lightweight base64 data URI thumbnail for the sidebar library card."""
+    if PILImage is not None:
+        try:
+            with PILImage.open(io.BytesIO(raw_bytes)) as img:
+                thumb = img.copy()
+                thumb.thumbnail((72, 72))
+                if thumb.mode not in ("RGB", "RGBA"):
+                    thumb = thumb.convert("RGB")
+                out = io.BytesIO()
+                fmt = "PNG" if thumb.mode == "RGBA" else "JPEG"
+                out_mime = "image/png" if fmt == "PNG" else "image/jpeg"
+                thumb.save(out, format=fmt, quality=80)
+                b64 = base64.b64encode(out.getvalue()).decode("ascii")
+                return f"data:{out_mime};base64,{b64}"
+        except Exception:
+            pass
+    if len(raw_bytes) <= 120 * 1024:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:{mime_type};base64,{b64}"
+    return ""
+
+
+def describe_image_with_gemini(client, image_bytes: bytes, mime_type: str, cfg: dict, label: str = "") -> str:
+    """Generate a rich searchable description (with OCR) for an image using Gemini."""
+    if client is None or types is None:
+        raise RuntimeError("Gemini client is not available.")
+    candidates = _model_candidates(cfg.get("model") or DEFAULT_CHAT_MODEL, cfg.get("avail_models"))
+    prompt_text = f"{IMAGE_DESCRIBE_PROMPT}\nSource label: {label}" if label else IMAGE_DESCRIBE_PROMPT
+    part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+    last_err: Exception | None = None
+
+    for cand in candidates[:3]:
+        try:
+            res = with_retry(
+                lambda m=cand: client.models.generate_content(
+                    model=m,
+                    contents=[part, prompt_text],
+                    config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=700),
+                ),
+                tries=4,
+            )
+            desc = (getattr(res, "text", None) or "").strip()
+            if desc:
+                return desc
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            if _is_non_retryable_error(e) and "404" not in msg and "NOT_FOUND" not in msg:
+                raise
+            logger.warning("Image description failed on %s (%s); trying fallback.", cand, e)
+            continue
+
+    raise last_err or RuntimeError("No available Gemini model could describe this image.")
+
+
 def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
-    """Parse files in parallel, then batch-embed all chunks concurrently."""
+    """Parse documents and describe images, then batch-embed all chunks concurrently."""
     t_start = time.perf_counter()
     existing_docs = st.session_state.docs
-    unique_items: list[tuple[str, bytes]] = []
+    unique_doc_items: list[tuple[str, bytes]] = []
+    unique_image_items: list[tuple[str, bytes, str]] = []
     seen_hashes: set[str] = set()
     skipped: list[str] = []
     size_rejected: list[str] = []
+    errors: list[str] = []
     max_file_bytes = MAX_UPLOAD_MB * 1024 * 1024
     max_session_bytes = MAX_SESSION_UPLOAD_MB * 1024 * 1024
 
     for name, data in items:
-        if len(data) > max_file_bytes:
-            size_rejected.append(f"{name} (>{MAX_UPLOAD_MB} MB)")
+        ext = (name.rsplit(".", 1)[-1] if "." in name else "").lower()
+        is_img_ext = ext in IMAGE_UPLOAD_EXTS
+        limit_bytes = MAX_IMAGE_BYTES if is_img_ext else max_file_bytes
+        limit_mb = MAX_IMAGE_MB if is_img_ext else MAX_UPLOAD_MB
+
+        if len(data) > limit_bytes:
+            size_rejected.append(f"{name} (>{limit_mb} MB)")
             continue
         doc_id = hashlib.sha1(data).hexdigest()[:12]
         if doc_id in existing_docs or doc_id in seen_hashes:
             skipped.append(name)
             continue
-        seen_hashes.add(doc_id)
-        unique_items.append((name, data))
+
+        if is_img_ext:
+            img_mime = _sniff_image_mime(data, "")
+            if img_mime is None:
+                errors.append(f"{name}: invalid or non-image file (expected valid PNG, JPEG, or WebP image).")
+                continue
+            seen_hashes.add(doc_id)
+            unique_image_items.append((name, data, img_mime))
+        elif ext in ("pdf", "docx", "txt", "md"):
+            seen_hashes.add(doc_id)
+            unique_doc_items.append((name, data))
+        else:
+            errors.append(f"{name}: unsupported file type. Upload PDF, DOCX, TXT, MD, PNG, JPG, JPEG, or WebP.")
 
     if size_rejected:
-        st.warning(f"Skipped oversized files (limit {MAX_UPLOAD_MB} MB/file): {', '.join(size_rejected)}")
+        st.warning(f"Skipped oversized file(s): {', '.join(size_rejected)}")
 
-    if not unique_items:
+    total_new = len(unique_doc_items) + len(unique_image_items)
+    if not total_new:
+        for err in errors:
+            st.warning(err)
         if skipped:
             st.info(f"Already in library: {', '.join(skipped)}")
         return False
@@ -1638,39 +1794,97 @@ def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
     if remaining_slots <= 0:
         st.warning(f"Session file upload limit reached ({MAX_FILES_PER_SESSION} files per session).")
         return False
-    if len(unique_items) > remaining_slots:
+    if total_new > remaining_slots:
         st.warning(f"Only {remaining_slots} more file(s) allowed this session (limit {MAX_FILES_PER_SESSION}).")
-        unique_items = unique_items[:remaining_slots]
+        keep_docs = min(len(unique_doc_items), remaining_slots)
+        unique_doc_items = unique_doc_items[:keep_docs]
+        unique_image_items = unique_image_items[: max(0, remaining_slots - keep_docs)]
 
-    incoming_bytes = sum(len(d) for _, d in unique_items)
+    if unique_image_items:
+        rem_img = MAX_IMAGES_PER_SESSION - st.session_state.session_images_count
+        if rem_img <= 0:
+            st.warning(f"Session image limit reached ({MAX_IMAGES_PER_SESSION} images per session).")
+            unique_image_items = []
+        elif len(unique_image_items) > rem_img:
+            st.warning(f"Only {rem_img} more image(s) allowed this session (limit {MAX_IMAGES_PER_SESSION}).")
+            unique_image_items = unique_image_items[:rem_img]
+
+    incoming_bytes = sum(len(d) for _, d in unique_doc_items) + sum(len(d) for _, d, _ in unique_image_items)
+    if not (unique_doc_items or unique_image_items):
+        for err in errors:
+            st.warning(err)
+        return False
     if st.session_state.session_upload_bytes + incoming_bytes > max_session_bytes:
         st.warning(f"Session total upload size limit reached ({MAX_SESSION_UPLOAD_MB} MB per session).")
         return False
 
-    progress = st.progress(0.0, text="Parsing documents in parallel...")
+    progress = st.progress(0.0, text="Processing uploaded files...")
     parsed_docs: list[dict] = []
-    errors: list[str] = []
 
-    # Step 1: Multi-threaded parsing & chunking
-    workers = min(cfg["workers"], len(unique_items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {
-            pool.submit(_parse_and_chunk_file, name, data, cfg["chunk"], cfg["overlap"]): name
-            for name, data in unique_items
-        }
-        done = 0
-        for fut in as_completed(future_map):
-            name = future_map[fut]
-            done += 1
-            try:
-                res = fut.result()
-                if not res["chunks"]:
-                    errors.append(f"{name}: no extractable text found (scanned PDFs need OCR).")
-                else:
-                    parsed_docs.append(res)
-            except Exception as e:
-                errors.append(f"{name}: {e}")
-            progress.progress(0.35 * (done / len(unique_items)), text=f"Parsed {done}/{len(unique_items)} files...")
+    # Step 1a: Multi-threaded document parsing & chunking
+    if unique_doc_items:
+        workers = min(cfg["workers"], len(unique_doc_items))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(_parse_and_chunk_file, name, data, cfg["chunk"], cfg["overlap"]): name
+                for name, data in unique_doc_items
+            }
+            done = 0
+            for fut in as_completed(future_map):
+                name = future_map[fut]
+                done += 1
+                try:
+                    res = fut.result()
+                    if not res["chunks"]:
+                        errors.append(f"{name}: no extractable text found (scanned PDFs need OCR).")
+                    else:
+                        res["source_type"] = "document"
+                        res["size_bytes"] = next(len(d) for n, d in unique_doc_items if n == name)
+                        parsed_docs.append(res)
+                except Exception as e:
+                    errors.append(f"{name}: {e}")
+                progress.progress(0.25 * (done / len(unique_doc_items)), text=f"Parsed {done}/{len(unique_doc_items)} files...")
+
+    # Step 1b: Describe & chunk uploaded images via Gemini
+    for idx_img, (name, data, img_mime) in enumerate(unique_image_items, 1):
+        progress.progress(
+            0.25 + 0.25 * (idx_img / max(1, len(unique_image_items))),
+            text=f"Analyzing image {name} ({idx_img}/{len(unique_image_items)})...",
+        )
+        try:
+            desc = describe_image_with_gemini(client, data, img_mime, cfg, label=name)
+            doc_id = hashlib.sha1(data).hexdigest()[:12]
+            text_chunks = split_text(desc, cfg["chunk"], cfg["overlap"])
+            passages = [
+                {
+                    "doc_id": doc_id,
+                    "doc": name,
+                    "title": name,
+                    "source_type": "image",
+                    "mime_type": img_mime,
+                    "page": None,
+                    "text": tc,
+                    "tokens": tokenize(tc),
+                }
+                for tc in text_chunks
+            ]
+            parsed_docs.append(
+                {
+                    "doc_id": doc_id,
+                    "name": name,
+                    "ext": "IMAGE",
+                    "pages": 1,
+                    "chunks": passages,
+                    "source_type": "image",
+                    "mime_type": img_mime,
+                    "image_bytes": data,
+                    "thumb_uri": _make_thumbnail_uri(data, img_mime),
+                    "size_bytes": len(data),
+                }
+            )
+        except Exception as e:
+            logger.exception("Failed describing uploaded image %s: %s", name, e)
+            errors.append(f"{name}: {explain(e)}")
 
     if not parsed_docs:
         progress.empty()
@@ -1681,10 +1895,9 @@ def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
     # Step 2: Concurrent batch embedding across all new chunks
     all_new_chunks = [c for d in parsed_docs for c in d["chunks"]]
     all_texts = [c["text"] for c in all_new_chunks]
-    total_batches = max(1, (len(all_texts) + 19) // 20)
 
     def _on_batch(done_b: int, total_b: int) -> None:
-        frac = 0.35 + 0.60 * (done_b / max(1, total_b))
+        frac = 0.50 + 0.45 * (done_b / max(1, total_b))
         progress.progress(frac, text=f"Embedding {len(all_texts)} passages ({done_b}/{total_b} batches)...")
 
     try:
@@ -1704,24 +1917,30 @@ def ingest_items(client, items: list[tuple[str, bytes]], cfg: dict) -> bool:
     emb = st.session_state.emb
     if emb is not None and emb.shape[1] != vecs.shape[1]:
         progress.empty()
-        st.error("Embedding dimension changed. Remove existing documents before switching embedding models.")
+        st.error("Embedding dimension changed. Remove existing sources before switching embedding models.")
         return False
 
     # Step 3: Commit atomically on main thread
     st.session_state.emb = vecs if emb is None else np.vstack([emb, vecs])
     st.session_state.chunks.extend(all_new_chunks)
-    accepted_names = {d["name"] for d in parsed_docs}
     st.session_state.session_files_count += len(parsed_docs)
-    st.session_state.session_upload_bytes += sum(len(data) for name, data in unique_items if name in accepted_names)
+    st.session_state.session_images_count += sum(1 for d in parsed_docs if d.get("source_type") == "image")
+    st.session_state.session_upload_bytes += sum(d["size_bytes"] for d in parsed_docs)
     total_sec = time.perf_counter() - t_start
     for d in parsed_docs:
-        st.session_state.docs[d["doc_id"]] = {
+        entry = {
             "name": d["name"],
             "ext": d["ext"],
             "pages": d["pages"],
             "passages": len(d["chunks"]),
             "seconds": round(total_sec, 2),
+            "source_type": d["source_type"],
         }
+        if d["source_type"] == "image":
+            entry["mime_type"] = d["mime_type"]
+            entry["image_bytes"] = d["image_bytes"]
+            entry["thumb_uri"] = d["thumb_uri"]
+        st.session_state.docs[d["doc_id"]] = entry
 
     progress.progress(1.0, text=f"Indexed {len(all_new_chunks)} passages in {total_sec:.2f}s")
     time.sleep(0.15)
@@ -1889,10 +2108,7 @@ def extract_link_text(body: str, content_type: str) -> tuple[str, str]:
             extracted = ""
 
     if BeautifulSoup is not None:
-        try:
-            soup = BeautifulSoup(body, "lxml")
-        except Exception:
-            soup = BeautifulSoup(body, "html.parser")
+        soup = BeautifulSoup(body, "html.parser")
         if soup.title and soup.title.string:
             title = re.sub(r"\s+", " ", soup.title.string).strip()
         if not extracted:
@@ -1940,8 +2156,8 @@ def _github_readme_candidates(url: str) -> list[str]:
     ]
 
 
-def _http_get_once(url: str) -> tuple[str, str, int, str, bytes]:
-    """Fetch URL with manual SSRF-checked redirects (max 3). Returns (final_url, domain, status, content_type, raw_bytes)."""
+def _http_get_once(url: str) -> tuple[str, str, int, str, str, bytes]:
+    """Fetch URL with manual SSRF-checked redirects (max 3). Returns (final_url, domain, status, content_type, header_encoding, raw_bytes)."""
     current_url, domain = validate_public_url(url)
     for hop in range(MAX_LINK_REDIRECTS + 1):
         current_url, domain = validate_public_url(current_url)
@@ -1963,7 +2179,7 @@ def _http_get_once(url: str) -> tuple[str, str, int, str, bytes]:
 
             cl = resp.headers.get("Content-Length")
             if cl and cl.isdigit() and int(cl) > MAX_LINK_BYTES:
-                raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
+                raise ValueError(f"Page or image exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
 
             chunks_buf: list[bytes] = []
             total_len = 0
@@ -1972,13 +2188,14 @@ def _http_get_once(url: str) -> tuple[str, str, int, str, bytes]:
                     continue
                 total_len += len(chunk_b)
                 if total_len > MAX_LINK_BYTES:
-                    raise ValueError(f"Page exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
+                    raise ValueError(f"Page or image exceeds the {MAX_LINK_BYTES // (1024 * 1024)} MB limit.")
                 chunks_buf.append(chunk_b)
 
             raw_bytes = b"".join(chunks_buf)
             ct = resp.headers.get("Content-Type") or ""
-            enc = resp.encoding or resp.apparent_encoding or "utf-8"
-            return current_url, domain, resp.status_code, f"{ct}||{enc}", raw_bytes
+            # Never access resp.apparent_encoding after iter_content consumes the stream
+            header_enc = resp.encoding or ""
+            return current_url, domain, resp.status_code, ct, header_enc, raw_bytes
     raise ValueError("Too many redirects while fetching this link.")
 
 
@@ -1987,12 +2204,11 @@ def _fetch_http_with_retry(url: str) -> tuple[str, str, int, str, str, bytes]:
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
-            final_url, domain, status, ct_enc, raw_bytes = _http_get_once(url)
+            final_url, domain, status, ct, header_enc, raw_bytes = _http_get_once(url)
             if status in (429, 500, 502, 503, 504) and attempt == 0:
                 time.sleep(0.8)
                 continue
-            ct, enc = ct_enc.split("||", 1)
-            return final_url, domain, status, ct, enc, raw_bytes
+            return final_url, domain, status, ct, header_enc, raw_bytes
         except requests.Timeout as e:
             last_exc = e
             if attempt == 0:
@@ -2006,7 +2222,7 @@ def _fetch_http_with_retry(url: str) -> tuple[str, str, int, str, str, bytes]:
                 time.sleep(0.8)
                 continue
             logger.warning("Network error fetching URL %s: %s", url, e)
-            raise ValueError("Could not connect to this page.") from e
+            raise ValueError("Could not connect to this URL.") from e
     raise ValueError("Timed out while trying to reach this page.") from last_exc
 
 
@@ -2050,7 +2266,7 @@ def _extract_with_url_context(client, url: str, cfg: dict | None = None) -> tupl
 
 
 def fetch_link_content(raw_url: str, client=None, cfg: dict | None = None) -> dict:
-    """Safely fetch and extract readable text from a public URL (with GitHub README & UrlContext fallbacks)."""
+    """Safely fetch a public URL (HTML, plain text, GitHub README, or JPEG/PNG/WebP/GIF image)."""
     if requests is None:
         raise RuntimeError("Link fetching requires the `requests` package.")
 
@@ -2062,7 +2278,7 @@ def fetch_link_content(raw_url: str, client=None, cfg: dict | None = None) -> di
         try:
             final_url, gh_domain, status, ct, enc, raw_bytes = _fetch_http_with_retry(gh_raw_url)
             if status == 200 and raw_bytes:
-                text = raw_bytes.decode(enc, errors="ignore").strip()
+                text = _decode_text_bytes(raw_bytes, enc).strip()
                 if len(text) >= 40:
                     repo_label = "/".join(urlsplit(validated_url).path.strip("/").split("/")[:2])
                     truncated = False
@@ -2070,6 +2286,7 @@ def fetch_link_content(raw_url: str, client=None, cfg: dict | None = None) -> di
                         text = text[:MAX_LINK_TEXT_CHARS].rsplit(" ", 1)[0].strip()
                         truncated = True
                     return {
+                        "kind": "link",
                         "url": validated_url,
                         "domain": domain,
                         "title": f"{repo_label} (README)",
@@ -2080,38 +2297,57 @@ def fetch_link_content(raw_url: str, client=None, cfg: dict | None = None) -> di
         except ValueError:
             continue
 
-    # 2. Standard HTTP fetch with browser-like headers, redirect SSRF checks, and content sniffing
+    # 2. Standard HTTP fetch with browser-like headers, redirect SSRF checks, and image/text sniffing
     blocked_reason: str | None = None
     final_resp_url = validated_url
     title = ""
     text = ""
 
-    try:
-        final_resp_url, domain, status, ct, raw_enc, raw_bytes = _fetch_http_with_retry(validated_url)
-        if status == 403:
-            blocked_reason = "This site blocked automated access (403)."
-        elif status == 429:
-            blocked_reason = "This site rate-limited requests (429)."
-        elif status == 401:
-            blocked_reason = "This page needs JavaScript or a login."
-        elif status == 404:
-            raise ValueError("Page not found (404).")
-        elif status >= 400:
-            blocked_reason = f"Couldn't read text from this page (HTTP {status})."
-        else:
-            ok_type, sniffed_ct = _is_text_like(raw_bytes, ct)
-            if not ok_type:
-                raise ValueError(f"Unsupported page content type ({sniffed_ct or 'binary'}). Only HTML and plain text are supported.")
-            body = raw_bytes.decode(raw_enc, errors="ignore")
-            title, text = extract_link_text(body, sniffed_ct)
-            low_body = body.lower()
-            if len(text.strip()) < MIN_LINK_TEXT_CHARS:
-                if any(k in low_body for k in ("enable javascript", "requires javascript", "sign in", "log in", "captcha")):
-                    blocked_reason = "This page needs JavaScript or a login."
-                else:
-                    blocked_reason = "The page has too little readable text."
-    except ValueError:
-        raise
+    final_resp_url, domain, status, ct, raw_enc, raw_bytes = _fetch_http_with_retry(validated_url)
+    if status == 403:
+        blocked_reason = "This site blocked automated access (403)."
+    elif status == 429:
+        blocked_reason = "This site rate-limited requests (429)."
+    elif status == 401:
+        blocked_reason = "This page needs JavaScript or a login."
+    elif status == 404:
+        raise ValueError("Page or image not found (404).")
+    elif status == 400:
+        raise ValueError("The remote server rejected this URL (HTTP 400).")
+    elif status >= 400:
+        blocked_reason = f"Couldn't read text from this page (HTTP {status})."
+    else:
+        # Check if response is an image (Content-Type or magic-byte sniffing)
+        img_mime = _sniff_image_mime(raw_bytes, ct)
+        if img_mime is not None:
+            if len(raw_bytes) > MAX_IMAGE_BYTES:
+                raise ValueError(f"Image exceeds the {MAX_IMAGE_MB} MB limit.")
+            path_tail = urlsplit(final_resp_url).path.rstrip("/").rsplit("/", 1)[-1]
+            return {
+                "kind": "image",
+                "url": final_resp_url,
+                "domain": domain,
+                "title": path_tail or domain,
+                "mime_type": img_mime,
+                "image_bytes": raw_bytes,
+                "truncated": False,
+                "via_url_context": False,
+            }
+
+        ok_type, sniffed_ct = _is_text_like(raw_bytes, ct)
+        if not ok_type:
+            raise ValueError(
+                f"Unsupported content type ({sniffed_ct or 'binary'}). "
+                "Supported: HTML, plain text, and JPEG/PNG/WebP/GIF images."
+            )
+        body = _decode_text_bytes(raw_bytes, raw_enc)
+        title, text = extract_link_text(body, sniffed_ct)
+        low_body = body.lower()
+        if len(text.strip()) < MIN_LINK_TEXT_CHARS:
+            if any(k in low_body for k in ("enable javascript", "requires javascript", "sign in", "log in", "captcha")):
+                blocked_reason = "This page needs JavaScript or a login."
+            else:
+                blocked_reason = "The page has too little readable text."
 
     # 3. Fallback to Gemini UrlContext when blocked (403/429) or too little text (< 200 chars)
     via_url_context = False
@@ -2124,7 +2360,6 @@ def fetch_link_content(raw_url: str, client=None, cfg: dict | None = None) -> di
             via_url_context = True
 
     if blocked_reason is not None:
-        # Preserve small static pages like example.com (40..199 chars) if no login/JS/HTTP error
         if blocked_reason == "The page has too little readable text." and len(text.strip()) >= 40:
             pass
         elif len(text.strip()) < 40 and blocked_reason == "The page has too little readable text.":
@@ -2141,6 +2376,7 @@ def fetch_link_content(raw_url: str, client=None, cfg: dict | None = None) -> di
         truncated = True
 
     return {
+        "kind": "link",
         "url": final_resp_url,
         "domain": domain,
         "title": title or domain,
@@ -2160,7 +2396,7 @@ def _url_already_indexed(url: str) -> bool:
 
 
 def ingest_link(client, raw_url: str, cfg: dict) -> tuple[bool, str]:
-    """Fetch, chunk, embed, and add a web page link into the shared RAG index."""
+    """Fetch, extract/describe, chunk, embed, and add a web page or image link into the RAG index."""
     if st.session_state.session_links_count >= MAX_LINKS_PER_SESSION:
         return False, f"Session link limit reached ({MAX_LINKS_PER_SESSION} links per session)."
 
@@ -2179,16 +2415,87 @@ def ingest_link(client, raw_url: str, cfg: dict) -> tuple[bool, str]:
         return False, str(e)
     except Exception as e:
         logger.exception("Unexpected error fetching URL %s: %s", validated_url, e)
-        return False, "Could not read this page due to an unexpected error."
+        return False, f"Could not read this URL ({type(e).__name__}: {str(e)[:120]})."
 
     final_url = page_data["url"]
     if _url_already_indexed(final_url):
         return False, "This URL is already in your library."
 
+    if page_data.get("kind") == "image":
+        if st.session_state.session_images_count >= MAX_IMAGES_PER_SESSION:
+            return False, f"Session image limit reached ({MAX_IMAGES_PER_SESSION} images per session)."
+        try:
+            desc = describe_image_with_gemini(
+                client,
+                page_data["image_bytes"],
+                page_data["mime_type"],
+                cfg,
+                label=final_url,
+            )
+        except Exception as e:
+            logger.exception("Failed describing image URL %s: %s", final_url, e)
+            return False, explain(e)
+
+        doc_id = "img_" + hashlib.sha1(final_url.encode("utf-8")).hexdigest()[:10]
+        text_chunks = split_text(desc, cfg["chunk"], cfg["overlap"])
+        if not text_chunks:
+            return False, "Could not generate a searchable description for this image."
+        passages = [
+            {
+                "doc_id": doc_id,
+                "doc": final_url,
+                "title": page_data["title"],
+                "url": final_url,
+                "source_type": "image",
+                "mime_type": page_data["mime_type"],
+                "page": None,
+                "text": tc,
+                "tokens": tokenize(tc),
+            }
+            for tc in text_chunks
+        ]
+        try:
+            vecs = embed_parallel(
+                client,
+                cfg["embed_model"],
+                [p["text"] for p in passages],
+                "RETRIEVAL_DOCUMENT",
+                max_workers=cfg["workers"],
+            )
+        except Exception as e:
+            logger.exception("Failed embedding image link %s: %s", final_url, e)
+            return False, explain(e)
+
+        emb = st.session_state.emb
+        if emb is not None and emb.shape[1] != vecs.shape[1]:
+            return False, "Embedding dimension changed. Remove existing sources before switching embedding models."
+
+        st.session_state.emb = vecs if emb is None else np.vstack([emb, vecs])
+        st.session_state.chunks.extend(passages)
+        total_sec = time.perf_counter() - t_start
+        st.session_state.session_links_count += 1
+        st.session_state.session_images_count += 1
+        st.session_state.docs[doc_id] = {
+            "name": final_url,
+            "title": page_data["title"],
+            "domain": page_data["domain"],
+            "url": final_url,
+            "ext": "IMAGE",
+            "source_type": "image",
+            "mime_type": page_data["mime_type"],
+            "image_bytes": page_data["image_bytes"],
+            "thumb_uri": _make_thumbnail_uri(page_data["image_bytes"], page_data["mime_type"]),
+            "pages": 1,
+            "passages": len(passages),
+            "seconds": round(total_sec, 2),
+            "truncated": False,
+        }
+        return True, f"Added image '{page_data['title']}' ({len(passages)} passages indexed in {total_sec:.2f}s)."
+
     doc_id = "link_" + hashlib.sha1(final_url.encode("utf-8")).hexdigest()[:10]
     text_chunks = split_text(page_data["text"], cfg["chunk"], cfg["overlap"])
     if not text_chunks:
-        return False, "Couldn't read text from this page."
+        return False, "The page has no readable text."
 
     passages = [
         {
@@ -2248,8 +2555,7 @@ def ingest_link(client, raw_url: str, cfg: dict) -> tuple[bool, str]:
 # --------------------------------------------------------------------------
 
 SYSTEM_PROMPT = (
-    "You answer questions accurately using only the numbered document and link context passages provided. "
-    "Each passage is labeled with its file name or link URL. "
+    "You answer questions accurately using only the numbered context passages provided. "
     "Cite supporting passages inline using square brackets like [1] or [2][3]. "
     "If the passages do not contain enough evidence, say so clearly and do not guess. "
     "Structure answers cleanly using concise paragraphs, bold key terms, or bullet points."
@@ -2355,10 +2661,7 @@ def _condense_query(
     fallback_models: list[str] | None = None,
     on_retry=None,
 ) -> str:
-    clean_hist = [m for m in history if not m.get("is_error")]
-    if not clean_hist:
-        return question
-    convo = "\n".join(f"{m['role']}: {m['content'][:450]}" for m in clean_hist[-4:])
+    convo = "\n".join(f"{m['role']}: {m['content'][:450]}" for m in history[-4:])
     prompt = (
         "Rewrite the final question into a concise standalone search query using the conversation context. "
         "Return ONLY the search query.\n\n"
@@ -2474,8 +2777,12 @@ def retrieve_parallel(
 
     order = np.argsort(-scores)[: cfg["top_k"]]
     hits = [(int(i), float(scores[i])) for i in order if scores[i] >= cfg["min_score"]]
-    # For generic overview/summary requests over an indexed source, fall back to leading passages
-    if not hits and re.search(r"\b(summarize|summary|overview|what'?s\s+on|what\s+is\s+on|describe)\b", prompt, re.IGNORECASE):
+    # For generic overview/summary or visual image queries over indexed sources, fall back to leading passages
+    if not hits and re.search(
+        r"\b(summarize|summary|overview|what'?s\s+on|what\s+is\s+on|describe|what\s+car|what\s+color|in\s+(?:the|this)\s+image|this\s+(?:image|photo|picture))\b",
+        prompt,
+        re.IGNORECASE,
+    ):
         valid_indices = [i for i in range(len(chunks)) if mask is None or mask[i]]
         hits = [(i, max(0.0, float(scores[i]))) for i in valid_indices[: cfg["top_k"]]]
     return hits, search_query, time.perf_counter() - t0
@@ -2617,7 +2924,7 @@ def inject_web_citations(answer: str, grounding_state: dict, chunk_to_num: dict[
 def _open_stream(
     client,
     model: str,
-    contents: str,
+    contents,
     cfg: dict,
     system_instruction: str = SYSTEM_PROMPT,
     use_web: bool = False,
@@ -2663,6 +2970,9 @@ def _format_passage_label(c: dict) -> str:
     if c.get("source_type") == "link":
         title = c.get("title")
         return f"Link: {title} ({c['doc']})" if title and title != c["doc"] else f"Link: {c['doc']}"
+    if c.get("source_type") == "image":
+        title = c.get("title")
+        return f"Image: {title} ({c['doc']})" if title and title != c["doc"] else f"Image: {c['doc']}"
     return f"{c['doc']}{', page ' + str(c['page']) if c.get('page') else ''}"
 
 
@@ -2685,16 +2995,16 @@ def stream_answer(
     on_retry=None,
     on_stream_ready=None,
     url_context_urls: list[str] | None = None,
+    image_parts: list[tuple[bytes, str, str]] | None = None,
 ):
-    clean_hist = [m for m in history if not m.get("is_error")]
-    convo = "\n".join(f"{m['role']}: {m['content'][:700]}" for m in clean_hist[-6:]) or "(none)"
+    convo = "\n".join(f"{m['role']}: {m['content'][:700]}" for m in history[-6:]) or "(none)"
     use_web = mode_type in ("web", "combined")
     use_url_context = mode_type == "url_context"
 
     if use_url_context:
         sys_inst = SYSTEM_PROMPT_URL_CONTEXT
         url_lines = "\n".join(f"[{idx}] {u}" for idx, u in enumerate(url_context_urls or [], 1))
-        contents = f"Reference URL(s):\n{url_lines}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
+        text_prompt = f"Reference URL(s):\n{url_lines}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
     elif mode_type == "web":
         sys_inst = SYSTEM_PROMPT_WEB
         q_block = (
@@ -2702,7 +3012,7 @@ def stream_answer(
             if search_query and search_query.strip().lower() != question.strip().lower()
             else f"Question: {question}"
         )
-        contents = f"Conversation so far:\n{convo}\n\n{q_block}"
+        text_prompt = f"Conversation so far:\n{convo}\n\n{q_block}"
     elif mode_type == "combined":
         sys_inst = SYSTEM_PROMPT_COMBINED
         ctx = "\n\n".join(
@@ -2714,14 +3024,23 @@ def stream_answer(
             if search_query and search_query.strip().lower() != question.strip().lower()
             else f"Question: {question}"
         )
-        contents = f"Document context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\n{q_block}"
+        text_prompt = f"Document context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\n{q_block}"
     else:
         sys_inst = SYSTEM_PROMPT
         ctx = "\n\n".join(
             f"[{n}] ({_format_passage_label(c)})\n{c['text']}"
             for n, c in enumerate(passages, 1)
         )
-        contents = f"Context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
+        text_prompt = f"Context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
+
+    if image_parts:
+        img_note = "\n\nAttached original image(s) for visual inspection: " + ", ".join(lbl for _, _, lbl in image_parts)
+        contents = [text_prompt + img_note] + [
+            types.Part.from_bytes(data=img_b, mime_type=img_mime)
+            for img_b, img_mime, _ in image_parts
+        ]
+    else:
+        contents = text_prompt
 
     candidates = _model_candidates(cfg["model"], cfg.get("avail_models"))
     last_err = None
@@ -2786,11 +3105,12 @@ def stream_answer(
 
 def _compute_source_mode(sources: list[dict], ran_web: bool = False) -> str:
     has_doc = any(s.get("type", "document") == "document" for s in sources)
+    has_img = any(s.get("type") == "image" for s in sources)
     has_link = any(s.get("type") == "link" for s in sources)
-    has_web = any(s.get("type") == "web" for s in sources) or (ran_web and not has_doc and not has_link)
+    has_web = any(s.get("type") == "web" for s in sources) or (ran_web and not has_doc and not has_link and not has_img)
     parts = [
         label
-        for cond, label in ((has_doc, "Documents"), (has_link, "Links"), (has_web, "Web"))
+        for cond, label in ((has_doc, "Documents"), (has_img, "Images"), (has_link, "Links"), (has_web, "Web"))
         if cond
     ]
     return " + ".join(parts) if parts else "Documents"
@@ -2802,7 +3122,7 @@ def _render_answer_badge(source_mode: str | None) -> None:
     cls = "fo-answer-badge"
     if source_mode == "Web":
         cls += " fo-answer-badge-web"
-    elif "+" in source_mode or source_mode == "Links":
+    elif "+" in source_mode or source_mode in ("Links", "Images"):
         cls += " fo-answer-badge-mix"
     st.markdown(
         f'<div class="{cls}">Answered from: {html.escape(source_mode)}</div>',
@@ -2864,6 +3184,31 @@ def render_sources(sources: list[dict]) -> None:
                     f'</div>',
                     unsafe_allow_html=True,
                 )
+            elif src_type == "image":
+                pct = int(round(max(0.0, min(1.0, s.get("score", 0.0))) * 100))
+                raw_url = (s.get("url") or "").strip()
+                safe_url = html.escape(raw_url, quote=True)
+                title = html.escape(s.get("title") or s.get("doc") or "Image")
+                name_html = (
+                    f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">{title}</a>'
+                    if safe_url
+                    else title
+                )
+                url_html = f'<div class="src-url">{safe_url}</div>' if safe_url else ""
+                body = html.escape(s["text"][:850].replace("\n", " "))
+                more = "..." if len(s["text"]) > 850 else ""
+                st.markdown(
+                    f'<div class="src-card">'
+                    f'<div class="src-top"><span class="src-id">{s["n"]}</span>'
+                    f'<span class="src-type src-type-image">Image</span>'
+                    f'<span class="src-name">{name_html}</span>'
+                    f'<span class="src-score">{pct}% match</span></div>'
+                    f'{url_html}'
+                    f'<div class="src-bar"><div style="width:{pct}%"></div></div>'
+                    f'<div class="src-text">{body}{more}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
             else:
                 pct = int(round(max(0.0, min(1.0, s.get("score", 0.0))) * 100))
                 loc = html.escape(s["doc"]) + (f" · Page {s['page']}" if s.get("page") else "")
@@ -2911,6 +3256,17 @@ def transcript_markdown() -> str:
                         lines.append(f"- [{s['n']}] [Link] [{title}]({url}) — {url} ({pct}%)")
                     else:
                         lines.append(f"- [{s['n']}] [Link] {title} ({pct}%)")
+                elif stype == "image":
+                    title = s.get("title") or s.get("doc") or "Image"
+                    url = s.get("url") or ""
+                    pct = int(round(s.get("score", 0.0) * 100))
+                    desc = (s.get("text") or "").replace("\n", " ").strip()
+                    if url:
+                        lines.append(f"- [{s['n']}] [Image] [{title}]({url}) — {url} ({pct}%)")
+                    else:
+                        lines.append(f"- [{s['n']}] [Image] {title} ({pct}%)")
+                    if desc:
+                        lines.append(f"  > {desc[:400]}")
                 else:
                     loc = s["doc"] + (f", page {s['page']}" if s.get("page") else "")
                     lines.append(f"- [{s['n']}] [Document] {loc} ({int(round(s.get('score', 0.0) * 100))}%)")
@@ -2988,14 +3344,14 @@ def sidebar(api_key: str) -> dict:
         # Document Library
         st.markdown('<div class="fo-side-title">Document Library</div>', unsafe_allow_html=True)
         files = st.file_uploader(
-            "Upload PDF, DOCX, TXT, or MD",
-            type=["pdf", "docx", "txt", "md"],
+            "Upload PDF, DOCX, TXT, MD, or Images",
+            type=UPLOAD_FILE_TYPES,
             accept_multiple_files=True,
             key=f"uploader_{st.session_state.uploader_key}",
             label_visibility="collapsed",
         )
         st.caption(
-            f"Limits: max {MAX_FILES_PER_SESSION} files/session · {MAX_UPLOAD_MB} MB/file"
+            f"Limits: max {MAX_FILES_PER_SESSION} files/session · {MAX_UPLOAD_MB} MB/doc · {MAX_IMAGE_MB} MB/image"
         )
 
         cfg = {
@@ -3078,7 +3434,26 @@ def sidebar(api_key: str) -> dict:
         for doc_id, d in list(st.session_state.docs.items()):
             col_info, col_rm = st.columns([5, 1.3], gap="small")
             with col_info:
-                if d.get("source_type") == "link":
+                if d.get("source_type") == "image":
+                    label = html.escape(d.get("title") or d.get("domain") or d["name"])
+                    sub = html.escape(d.get("domain") or d.get("mime_type") or "Image")
+                    thumb = d.get("thumb_uri") or ""
+                    thumb_html = f'<img class="fo-thumb" src="{thumb}" alt="thumbnail">' if thumb else ""
+                    safe_url = html.escape(d.get("url") or "", quote=True)
+                    title_html = (
+                        f'<b><a href="{safe_url}" target="_blank" rel="noopener noreferrer">{label}</a></b>'
+                        if safe_url
+                        else f'<b>{label}</b>'
+                    )
+                    st.markdown(
+                        f'<div class="fo-doc">'
+                        f'<div class="fo-doc-row">{thumb_html}<span class="fo-ext">IMAGE</span>'
+                        f'{title_html}</div>'
+                        f'<div class="fo-doc-meta">{sub} · {d["passages"]} passages · {d["seconds"]}s</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                elif d.get("source_type") == "link":
                     label = html.escape(d.get("title") or d.get("domain") or d["name"])
                     domain = html.escape(d.get("domain") or "")
                     trunc = " · truncated" if d.get("truncated") else ""
@@ -3121,7 +3496,8 @@ def sidebar(api_key: str) -> dict:
         st.caption(
             f"Session usage: {st.session_state.question_count}/{MAX_QUESTIONS_PER_SESSION} questions · "
             f"{st.session_state.session_files_count}/{MAX_FILES_PER_SESSION} files · "
-            f"{st.session_state.session_links_count}/{MAX_LINKS_PER_SESSION} links"
+            f"{st.session_state.session_links_count}/{MAX_LINKS_PER_SESSION} links · "
+            f"{st.session_state.session_images_count}/{MAX_IMAGES_PER_SESSION} images"
         )
         if st.session_state.messages:
             st.download_button(
@@ -3185,10 +3561,10 @@ def empty_state(cfg: dict) -> None:
     web_enabled = cfg["search_mode"] != "Documents only"
     heading = "Ask anything or add documents" if web_enabled else "Add documents to start querying"
     intro = (
-        "Ask a question below right away using live web search, drop PDF, DOCX, TXT, or Markdown files "
-        "below or in the sidebar, or paste a web page URL under <b>Add a link</b>."
+        "Ask a question below right away using live web search, drop PDF, DOCX, TXT, MD, or image files "
+        "(PNG/JPG/WebP) below or in the sidebar, or paste a page or image URL under <b>Add a link</b>."
         if web_enabled
-        else "Drop PDF, DOCX, TXT, or Markdown files below or in the sidebar, or paste a web page URL under "
+        else "Drop PDF, DOCX, TXT, MD, or image files below or in the sidebar, or paste a page or image URL under "
         "<b>Add a link</b>. Folio extracts and embeds your passages concurrently for instant search."
     )
     st.markdown(
@@ -3208,7 +3584,7 @@ def empty_state(cfg: dict) -> None:
     with col_up:
         main_files = st.file_uploader(
             "Quick upload",
-            type=["pdf", "docx", "txt", "md"],
+            type=UPLOAD_FILE_TYPES,
             accept_multiple_files=True,
             key=f"main_uploader_{st.session_state.uploader_key}",
             label_visibility="collapsed",
@@ -3350,7 +3726,10 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                             direct_url_fallback.append(norm_u)
 
         # 2. If user refers to "the link" when no links are indexed and no URL was pasted
-        has_indexed_links = any(d.get("source_type") == "link" for d in st.session_state.docs.values())
+        has_indexed_links = any(
+            d.get("source_type") == "link" or bool(d.get("url"))
+            for d in st.session_state.docs.values()
+        )
         if not urls_in_prompt and not has_indexed_links and _prompt_refers_to_link(prompt):
             answer = "I don't have a link yet. Paste a URL in the chat or use Add a link in the sidebar."
             st.markdown(answer)
@@ -3420,8 +3799,32 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
 
         doc_passages = [st.session_state.chunks[i] for i, _ in hits]
         doc_sources: list[dict] = []
+        image_parts: list[tuple[bytes, str, str]] = []
+        seen_img_ids: set[str] = set()
         for n, (c, (_, s)) in enumerate(zip(doc_passages, hits), 1):
-            if c.get("source_type") == "link":
+            stype = c.get("source_type", "document")
+            if stype == "image":
+                doc_sources.append(
+                    {
+                        "n": n,
+                        "type": "image",
+                        "doc": c["doc"],
+                        "title": c.get("title") or c["doc"],
+                        "url": c.get("url") or "",
+                        "mime_type": c.get("mime_type") or "",
+                        "score": s,
+                        "text": c["text"],
+                    }
+                )
+                did = c.get("doc_id")
+                if did and did not in seen_img_ids and len(image_parts) < 3:
+                    d_entry = st.session_state.docs.get(did)
+                    if d_entry and d_entry.get("image_bytes") and d_entry.get("mime_type"):
+                        seen_img_ids.add(did)
+                        image_parts.append(
+                            (d_entry["image_bytes"], d_entry["mime_type"], d_entry.get("title") or d_entry["name"])
+                        )
+            elif stype == "link":
                 doc_sources.append(
                     {
                         "n": n,
@@ -3473,6 +3876,7 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                         mode_type="docs",
                         on_retry=_on_retry,
                         on_stream_ready=_clear_retry,
+                        image_parts=image_parts,
                     )
                 )
                 or ""
@@ -3493,6 +3897,7 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                             mode_type="docs",
                             on_retry=_on_retry,
                             on_stream_ready=_clear_retry,
+                            image_parts=image_parts,
                         )
                     )
                     or ""
@@ -3552,6 +3957,7 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                             grounding_state=grounding_state,
                             on_retry=_on_retry,
                             on_stream_ready=_clear_retry,
+                            image_parts=image_parts,
                         )
                     )
                     or ""
@@ -3584,6 +3990,7 @@ def _run_turn(client, cfg: dict, history: list[dict], prompt: str) -> tuple[str,
                                 mode_type="docs",
                                 on_retry=_on_retry,
                                 on_stream_ready=_clear_retry,
+                                image_parts=image_parts,
                             )
                         )
                         or ""

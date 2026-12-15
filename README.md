@@ -4,7 +4,8 @@ Folio is a Streamlit application that answers questions from uploaded PDF, DOCX,
 
 ## Features
 
-- **Document & link library**: Upload multiple PDF, DOCX, TXT, and Markdown files or paste public `http://` / `https://` web page URLs under **Add a link** (or directly in chat). Supports browser-like fetching (15s timeout, 5 MB limit, max 3 redirects, content-type sniffing, raw README fetching for GitHub repos, and Gemini URL Context fallback for JS-heavy or restricted pages) with full SSRF protection.
+- **Document, image & link library**: Upload multiple PDF, DOCX, TXT, Markdown, or image files (`PNG`, `JPG`, `JPEG`, `WebP`), or paste public `http://` / `https://` page or image URLs under **Add a link** (or directly in chat). Supports browser-like fetching (15s timeout, 5 MB limit, max 3 redirects, content/image sniffing, raw README fetching for GitHub repos, and Gemini URL Context fallback) with full SSRF protection.
+- **Multimodal image Q&A**: Automatically generates detailed searchable descriptions (including OCR) for uploaded or linked images, shows thumbnails in the sidebar, displays `Image` badges and citations, and attaches original image bytes when answering questions about indexed images.
 - **Web search with Google Search grounding**: Toggle **Search the web** in the sidebar and choose between:
   - **Documents first, web as fallback** (default): Searches uploaded documents and added links first, falling back to Google Search if no passage passes the threshold or no sources are indexed.
   - **Documents + web**: Combines uploaded document/link passages with live Google Search results.
@@ -69,7 +70,9 @@ Never commit `.env` or `.streamlit/secrets.toml` to version control.
 - `FOLIO_MAX_QUESTIONS` (default: `30` per session)
 - `FOLIO_MAX_FILES` (default: `10` per session)
 - `FOLIO_MAX_LINKS` (default: `5` per session)
-- `FOLIO_MAX_UPLOAD_MB` (default: `15` MB per file)
+- `FOLIO_MAX_IMAGES` (default: `10` per session)
+- `FOLIO_MAX_UPLOAD_MB` (default: `15` MB per document)
+- `FOLIO_MAX_IMAGE_MB` (default: `5` MB per image)
 - `FOLIO_MAX_SESSION_MB` (default: `40` MB total per session)
 - `FOLIO_MAX_LINK_MB` (default: `5` MB per fetched link)
 - `FOLIO_MAX_LINK_CHARS` (default: `30000` extracted characters per link)
